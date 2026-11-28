@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import threading
 import uuid
 import zipfile
 from datetime import datetime, timezone
@@ -133,16 +135,19 @@ def load_scan_curves(scan_dir: Path) -> dict[str, Any] | None:
         }
 
 
+_VERIFICATION_LOCK = threading.Lock()
+
+
 def load_verification_log(runs_dir: Path) -> list[dict[str, Any]]:
     """Load persisted blind-verification trial entries."""
     log_path = runs_dir / "verification_log.json"
     if not log_path.is_file():
         return []
-    try:
-        raw = json.loads(log_path.read_text(encoding="utf-8"))
-        return list(raw.get("trials", []))
-    except Exception:
-        return []
+    raw = json.loads(log_path.read_text(encoding="utf-8"))
+    trials = raw.get("trials") if isinstance(raw, dict) else None
+    if not isinstance(trials, list) or not all(isinstance(trial, dict) for trial in trials):
+        raise ValueError("The verification log is invalid. Restore it before recording more trials.")
+    return trials
 
 
 def append_verification_trial(
@@ -153,12 +158,22 @@ def append_verification_trial(
     actual_cm: float | None,
     occlusion_severity: str | None = None,
     note: str = "",
+    *,
+    mode: str | None = None,
+    experiment_session: str | None = None,
+    calibration_id: str | None = None,
+    fixture_remounted: bool = False,
 ) -> dict[str, Any]:
     """Append a blind verification trial with computed absolute error."""
-    trials = load_verification_log(runs_dir)
+    if mode is not None and mode != "live":
+        raise ValueError("Physical verification requires an original live scan.")
+    if mode == "live" and (not experiment_session or not experiment_session.strip()):
+        raise ValueError("Enter an experiment session name before recording a trial.")
+    if any(value is not None and (not math.isfinite(value) or value < 0) for value in (predicted_cm, actual_cm)):
+        raise ValueError("Verification distances must be finite and non-negative.")
     error_cm = (
         round(abs(predicted_cm - actual_cm), 2)
-        if (predicted_cm is not None and actual_cm is not None)
+        if dsp_status == "anomaly_detected" and predicted_cm is not None and actual_cm is not None
         else None
     )
     entry = {
@@ -170,10 +185,43 @@ def append_verification_trial(
         "abs_error_cm": error_cm,
         "occlusion_severity": occlusion_severity or "",
         "note": note.strip(),
+        "mode": mode,
+        "experiment_session": experiment_session.strip() if experiment_session else None,
+        "calibration_id": calibration_id,
+        "fixture_remounted": fixture_remounted,
     }
-    trials.append(entry)
-    atomic_write_json(runs_dir / "verification_log.json", {"trials": trials})
+    with _VERIFICATION_LOCK:
+        trials = load_verification_log(runs_dir)
+        if any(trial.get("scan_id") == scan_id for trial in trials):
+            raise ValueError("This scan already has a verification entry.")
+        trials.append(entry)
+        atomic_write_json(runs_dir / "verification_log.json", {"trials": trials})
     return entry
+
+
+def summarize_verification_trials(trials: list[dict[str, Any]]) -> dict[str, Any]:
+    """Count each known live trial once and keep ambiguous outcomes visible."""
+    live = {trial["scan_id"]: trial for trial in trials if trial.get("mode") == "live" and trial.get("scan_id")}
+    empty = [trial for trial in live.values() if trial.get("actual_cm") is None]
+    blocked = [trial for trial in live.values() if trial.get("actual_cm") is not None]
+    errors = [
+        abs(trial["predicted_cm"] - trial["actual_cm"])
+        for trial in blocked
+        if trial.get("dsp_status") == "anomaly_detected" and trial.get("predicted_cm") is not None
+    ]
+    return {
+        "live_trials": len(live),
+        "sessions": len({trial["experiment_session"] for trial in live.values() if trial.get("experiment_session")}),
+        "empty_trials": len(empty),
+        "blocked_trials": len(blocked),
+        "false_positives": sum(trial.get("dsp_status") == "anomaly_detected" for trial in empty),
+        "missed_blockages": sum(trial.get("dsp_status") == "no_detectable_anomaly" for trial in blocked),
+        "inconclusive": sum(trial.get("dsp_status") == "inconclusive" for trial in live.values()),
+        "suspected": sum(trial.get("dsp_status") == "anomaly_suspected" for trial in live.values()),
+        "localized_trials": len(errors),
+        "mean_absolute_error_cm": float(np.mean(errors)) if errors else None,
+        "max_absolute_error_cm": float(np.max(errors)) if errors else None,
+    }
 
 
 def replay_saved_scan(

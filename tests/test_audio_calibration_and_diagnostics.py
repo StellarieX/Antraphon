@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 from typing import Any
 
@@ -113,6 +114,9 @@ class _FakeSoundDevice:
 
     def get_status(self) -> None:
         return None
+
+    def get_stream(self) -> Any:
+        return SimpleNamespace(active=False, close=lambda: None)
 
 
 def test_mocked_mic_array_stereo_negotiation_and_duplex_fallback() -> None:

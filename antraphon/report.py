@@ -286,7 +286,7 @@ def generate_inspection_report_html(
   <div class="grid">
     <div class="metric"><div class="kicker">Occlusion Indicator</div><div class="m-val">{_esc(occlusion)}</div></div>
     <div class="metric"><div class="kicker">Far-End Shadowing</div><div class="m-val">{shadow_str}</div></div>
-    <div class="metric"><div class="kicker">Sweep Spread</div><div class="m-val">{spread_str}</div></div>
+    <div class="metric"><div class="kicker">Within-capture Sweep Range</div><div class="m-val">{spread_str}</div></div>
     <div class="metric"><div class="kicker">Direct Cancellation</div><div class="m-val">{_esc(qm.get('direct_cancellation_db', '—'))} dB</div></div>
   </div>
 

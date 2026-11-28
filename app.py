@@ -59,6 +59,7 @@ from antraphon.storage import (
     load_verification_log,
     replay_saved_scan,
     save_scan_artifacts,
+    summarize_verification_trials,
 )
 
 load_dotenv()
@@ -614,7 +615,7 @@ def _render_results() -> None:
 
     occ_str = result.occlusion_severity or ("Clear" if result.dsp_status == "no_detectable_anomaly" else "—")
     spread_str = (
-        f"±{result.repeatability_spread_cm / 2.0:.1f} cm"
+        f"{result.repeatability_spread_cm:.1f} cm"
         if result.repeatability_spread_cm is not None
         else "—"
     )
@@ -631,7 +632,7 @@ def _render_results() -> None:
                 <div class="ap-metric-val" style="font-size:0.92rem;">{occ_str}</div>
             </div>
             <div class="ap-metric">
-                <div class="ap-metric-label">Sweep Spread</div>
+                <div class="ap-metric-label">Within-capture Sweep Range</div>
                 <div class="ap-metric-val">{spread_str}</div>
             </div>
             <div class="ap-metric">
@@ -846,9 +847,11 @@ def _render_results() -> None:
     # Blind Verification Scorecard (measure & log live physical accuracy)
     with st.expander("Blind Verification Scorecard (Log Ground-Truth Distance)", expanded=False):
         st.caption(
-            "Lock the scan prediction above first, then measure the actual obstruction distance "
-            "with a ruler and record it below to track real-world MAE and false-positive rate."
+            "Ask a second person to place the stopper and keep its location hidden until the scan is saved. "
+            "Then record the ruler measurement or confirm that the pipe was empty."
         )
+        ver_session = st.text_input("Experiment session", placeholder="e.g. Day 2, fixture B", key="ver_session")
+        ver_remounted = st.checkbox("Fixture remounted for this trial", key="ver_remounted")
         vc1, vc2, vc3, vc4 = st.columns([1.1, 1.0, 1.5, 1.0], vertical_alignment="bottom")
         with vc1:
             is_empty_ground_truth = st.checkbox("Pipe was empty", value=False, key="ver_empty_gt")
@@ -857,37 +860,52 @@ def _render_results() -> None:
                 "Measured Distance (cm)",
                 min_value=0.0,
                 max_value=float(session.geometry.length_cm),
-                value=min(25.0, float(session.geometry.length_cm)),
-                step=0.5,
+                value=None,
+                step=0.1,
                 disabled=is_empty_ground_truth,
                 key="ver_actual_cm",
             )
         with vc3:
             ver_note = st.text_input("Trial Note", value="", placeholder="e.g. Solid plug / Partial card", key="ver_note")
         with vc4:
-            if st.button("Record Trial", width="stretch", key="ver_record_btn"):
-                append_verification_trial(
-                    runs_dir=RUNS_DIR,
-                    scan_id=result.scan_id,
-                    dsp_status=result.dsp_status,
-                    predicted_cm=result.estimated_location_cm,
-                    actual_cm=None if is_empty_ground_truth else float(actual_cm),
-                    occlusion_severity=result.occlusion_severity,
-                    note=ver_note,
-                )
-                st.success("Trial recorded to verification scorecard.")
+            if st.button(
+                "Record Trial", width="stretch", key="ver_record_btn",
+                disabled=result.mode != "live" or not ver_session.strip() or (not is_empty_ground_truth and actual_cm is None),
+            ):
+                try:
+                    append_verification_trial(
+                        runs_dir=RUNS_DIR, scan_id=result.scan_id, dsp_status=result.dsp_status,
+                        predicted_cm=result.estimated_location_cm,
+                        actual_cm=None if is_empty_ground_truth else actual_cm,
+                        occlusion_severity=result.occlusion_severity, note=ver_note,
+                        mode=result.mode, experiment_session=ver_session,
+                        calibration_id=session.calibration_id, fixture_remounted=ver_remounted,
+                    )
+                    st.success("Trial recorded to verification scorecard.")
+                except (OSError, ValueError) as error:
+                    st.error(str(error))
 
-        trials = load_verification_log(RUNS_DIR)
+        try:
+            trials = load_verification_log(RUNS_DIR)
+        except (OSError, ValueError) as error:
+            trials = []
+            st.error(f"Could not read the verification log. {error}")
         if trials:
-            errors = [t["abs_error_cm"] for t in trials if t.get("abs_error_cm") is not None]
-            empty_trials = [t for t in trials if t.get("actual_cm") is None]
-            empty_fps = sum(1 for t in empty_trials if t.get("dsp_status") == "anomaly_detected")
+            remounted_only = st.checkbox("Show remounted trials only", key="ver_remounted_filter")
+            displayed = [trial for trial in trials if trial.get("fixture_remounted")] if remounted_only else trials
+            stats = summarize_verification_trials(displayed)
+            mae = stats["mean_absolute_error_cm"]
             s1, s2, s3, s4 = st.columns(4)
-            s1.metric("Logged Trials", str(len(trials)))
-            s2.metric("Median Abs Error", f"{float(np.median(errors)):.1f} cm" if errors else "—")
-            s3.metric("Worst Error", f"{float(np.max(errors)):.1f} cm" if errors else "—")
-            s4.metric("Empty False Positives", f"{empty_fps}/{len(empty_trials)}" if empty_trials else "—")
-            st.dataframe(trials, width="stretch", hide_index=True)
+            s1.metric("Live Trials / Sessions", f"{stats['live_trials']} / {stats['sessions']}")
+            s2.metric("Mean Absolute Error", f"{mae:.1f} cm" if mae is not None else "—")
+            s3.metric("Empty False Positives", f"{stats['false_positives']}/{stats['empty_trials']}")
+            s4.metric("Missed Blockages", f"{stats['missed_blockages']}/{stats['blocked_trials']}")
+            st.caption(
+                f"Distance error uses {stats['localized_trials']} localized trials. "
+                f"Suspected: {stats['suspected']}. Inconclusive: {stats['inconclusive']}. "
+                "Older rows without a live scan label are excluded from these metrics."
+            )
+            st.dataframe(displayed, width="stretch", hide_index=True)
 
     # Diagnostic Summary & Out-of-Pipeline Export
     st.markdown('<div class="ap-section-label">Summary & Export</div>', unsafe_allow_html=True)
