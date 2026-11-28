@@ -59,6 +59,10 @@ class PipeGeometry:
     def first_mode_cutoff_hz(self) -> float:
         return duct_cutoff_hz(self.inner_diameter_mm, self.temperature_c)
 
+    @property
+    def plane_wave_limit_hz(self) -> float:
+        return 0.80 * self.first_mode_cutoff_hz
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -120,6 +124,14 @@ class ExcitationConfig:
     def effective_bandwidth_hz(self) -> float:
         return max(1.0, self.f_end_hz - self.f_start_hz)
 
+    def validate_for_geometry(self, geometry: PipeGeometry) -> None:
+        geometry.validate()
+        if self.f_end_hz > geometry.plane_wave_limit_hz:
+            raise ValueError(f"Sweep end exceeds the {geometry.plane_wave_limit_hz:.0f} Hz limit for this pipe.")
+        if self.f_start_hz >= self.f_end_hz:
+            raise ValueError(f"Lower the sweep start below {self.f_end_hz:.0f} Hz for this pipe.")
+        self.validate()
+
     @classmethod
     def for_geometry(
         cls,
@@ -137,9 +149,9 @@ class ExcitationConfig:
         with 0.15 s quiet gaps (~2.2 s total capture for 5 reps) to minimize hand tremor
         and OS adaptive gain clamping while maintaining >30x echo tail clearance.
         """
-        safe_f_end = min(8000.0, 0.80 * geometry.first_mode_cutoff_hz, 0.42 * sample_rate_hz)
-        chosen_end = float(f_end_hz) if f_end_hz is not None else round(max(3000.0, safe_f_end), -2)
-        chosen_start = float(f_start_hz) if f_start_hz is not None else 1000.0
+        safe_f_end = math.floor(min(geometry.plane_wave_limit_hz, 0.42 * sample_rate_hz))
+        chosen_end = min(float(f_end_hz), safe_f_end) if f_end_hz is not None else min(8000.0, safe_f_end)
+        chosen_start = float(f_start_hz) if f_start_hz is not None else min(1000.0, chosen_end / 2.0)
 
         if geometry.length_cm <= 75.0:
             return cls(

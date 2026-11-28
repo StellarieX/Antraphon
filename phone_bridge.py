@@ -1,7 +1,7 @@
 """ANTRAPHON iPhone / Mobile Browser Full-Duplex HTTPS Companion Server.
 
 Enables using an iPhone's own speaker AND microphone directly via iOS Safari Web Audio
-(AudioWorklet), streaming raw float32 PCM over local Wi-Fi to the exact same deterministic
+(ScriptProcessorNode), streaming raw float32 PCM over local Wi-Fi to the deterministic
 ANTRAPHON DSP pipeline running on macOS/Windows.
 """
 
@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+from ipaddress import IPv4Address
 import json
-import socket
+import secrets
 import ssl
-import subprocess
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +21,7 @@ from typing import Any
 
 import numpy as np
 
+from antraphon.bridge_tls import ensure_self_signed_cert, write_private_file
 from antraphon.calibration import (
     attach_cap_calibration,
     build_open_calibration,
@@ -43,51 +44,6 @@ from antraphon.storage import create_scan_id, save_scan_artifacts
 APP_ROOT = Path(__file__).resolve().parent
 RUNS_DIR = APP_ROOT / "runs"
 ASSETS_LOGO = APP_ROOT / "assets" / "ANTRAPHON_Logo.png"
-
-
-def detect_lan_ip() -> str:
-    """Return local Wi-Fi / LAN IPv4 address for mobile companion access."""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("8.8.8.8", 80))
-            return str(s.getsockname()[0])
-    except OSError:
-        return "127.0.0.1"
-
-
-def ensure_self_signed_cert(cert_dir: Path, lan_ip: str) -> tuple[Path, Path]:
-    """Generate a local self-signed TLS cert with IP SAN for Safari getUserMedia."""
-    cert_dir.mkdir(parents=True, exist_ok=True)
-    cert_path = cert_dir / "phone_server.crt"
-    key_path = cert_dir / "phone_server.key"
-    ip_stamp = cert_dir / "lan_ip.txt"
-    if cert_path.is_file() and key_path.is_file() and ip_stamp.is_file():
-        if ip_stamp.read_text(encoding="utf-8").strip() == lan_ip:
-            return cert_path, key_path
-
-    san = f"DNS:localhost,IP:127.0.0.1,IP:{lan_ip}"
-    cmd = [
-        "openssl",
-        "req",
-        "-x509",
-        "-newkey",
-        "rsa:2048",
-        "-sha256",
-        "-days",
-        "30",
-        "-nodes",
-        "-keyout",
-        str(key_path),
-        "-out",
-        str(cert_path),
-        "-subj",
-        f"/CN={lan_ip}",
-        "-addext",
-        f"subjectAltName={san}",
-    ]
-    subprocess.run(cmd, check=True, capture_output=True, text=True)
-    ip_stamp.write_text(lan_ip, encoding="utf-8")
-    return cert_path, key_path
 
 
 def _logo_data_uri() -> str:
@@ -394,9 +350,9 @@ let micStream = null;
 let micSettings = {{}};
 let calibrated = false;
 
-function setStatus(kind, html) {{
+function setStatus(kind, message) {{
   document.getElementById('statusDot').className = 'dot ' + kind;
-  document.getElementById('statusText').innerHTML = html;
+  document.getElementById('statusText').textContent = message;
 }}
 
 function setBusy(busy) {{
@@ -512,6 +468,8 @@ async function captureFullDuplex(playbackFloat32, sampleRate) {{
 async function runCapture(action) {{
   setBusy(true);
   try {{
+    if (action === 'scan') document.getElementById('resultCard').style.display = 'none';
+    if (!pairingToken) throw new Error('Open the current pairing QR code on the desktop.');
     const ctx = await ensureAudio();
     const fs = Math.round(ctx.sampleRate);
     const repsVal = action === 'coupling-check' ? '1' : document.getElementById('reps').value;
@@ -528,7 +486,7 @@ async function runCapture(action) {{
     }});
 
     setStatus('busy', 'Fetching sweep waveform at ' + fs + ' Hz...');
-    const schedResp = await fetch('/api/schedule?' + params.toString());
+    const schedResp = await apiFetch('/api/schedule?' + params.toString());
     if (!schedResp.ok) throw new Error(await schedResp.text());
     const schedBuf = await schedResp.arrayBuffer();
     const playback = new Float32Array(schedBuf);
@@ -537,12 +495,12 @@ async function runCapture(action) {{
       setStatus('busy', 'Hands off phone — starting sweep in 0.5s...');
       await new Promise(r => setTimeout(r, 550));
     }}
-    setStatus('busy', 'Playing sweeps out of iPhone speaker &amp; recording on iPhone mic — hold still...');
+    setStatus('busy', 'Playing sweeps and recording with the iPhone microphone. Hold still.');
     const cap = await captureFullDuplex(playback, fs);
 
     setStatus('busy', `Captured ${{cap.pcm.length}} samples (mic peak: ${{cap.peakAbs.toFixed(4)}}). Analyzing...`);
     params.set('track_settings', JSON.stringify(micSettings));
-    const resp = await fetch('/api/' + action + '?' + params.toString(), {{
+    const resp = await apiFetch('/api/' + action + '?' + params.toString(), {{
       method: 'POST',
       headers: {{ 'Content-Type': 'application/octet-stream' }},
       body: cap.pcm.buffer,
@@ -552,11 +510,11 @@ async function runCapture(action) {{
 
     if (action === 'coupling-check') {{
       const kind = data.good ? 'ok' : 'err';
-      setStatus(kind, `Coupling ${{data.verdict}} · SNR: <strong>${{data.direct_snr_db}} dB</strong> · Peak: ${{data.peak_abs}} · ${{data.advice}}`);
+      setStatus(kind, `Coupling ${{data.verdict}} · SNR: ${{data.direct_snr_db}} dB · Peak: ${{data.peak_abs}} · ${{data.advice}}`);
     }} else if (action === 'calibrate') {{
       calibrated = Boolean(data.valid);
       if (calibrated) {{
-        setStatus('ok', `Empty-pipe baseline calibrated! Cancellation: <strong>${{data.quality_metrics.median_cancellation_db}} dB</strong> · SNR: ${{data.quality_metrics.direct_snr_db}} dB. Ready to scan.`);
+        setStatus('ok', `Empty-pipe baseline calibrated. Cancellation: ${{data.quality_metrics.median_cancellation_db}} dB · SNR: ${{data.quality_metrics.direct_snr_db}} dB. Ready to scan.`);
       }} else {{
         setStatus('err', 'Calibration failed quality check: ' + (data.warnings || []).join('; '));
       }}
@@ -567,7 +525,7 @@ async function runCapture(action) {{
         setStatus('err', 'Cap response weak: ' + (data.warnings || []).join('; '));
       }}
     }} else if (action === 'scan') {{
-      renderScanResult(data);
+      await renderScanResult(data);
       setStatus('ok', 'Scan complete! Mirrored live to desktop console.');
     }}
   }} catch (err) {{
@@ -577,7 +535,28 @@ async function runCapture(action) {{
   }}
 }}
 
-function renderScanResult(data) {{
+const pairingFragment = new URLSearchParams(location.hash.slice(1)).get('token');
+const pairingToken = pairingFragment || sessionStorage.getItem('antraphon-pairing');
+if (pairingFragment) {{
+  sessionStorage.setItem('antraphon-pairing', pairingFragment);
+  history.replaceState(null, '', location.pathname + location.search);
+}}
+
+function apiFetch(url, options = {{}}) {{
+  const headers = new Headers(options.headers);
+  if (pairingToken) headers.set('Authorization', 'Bearer ' + pairingToken);
+  return fetch(url, {{...options, headers, cache: 'no-store'}});
+}}
+
+async function showScanPlot(elementId, scanId, filename) {{
+  const response = await apiFetch('/api/plot/' + encodeURIComponent(scanId) + '/' + filename);
+  if (!response.ok) throw new Error('Scan plot unavailable.');
+  const img = document.getElementById(elementId);
+  if (img.src.startsWith('blob:')) URL.revokeObjectURL(img.src);
+  img.src = URL.createObjectURL(await response.blob());
+}}
+
+async function renderScanResult(data) {{
   const m = data.measurement;
   const d = data.diagnostics;
   const card = document.getElementById('resultCard');
@@ -587,8 +566,9 @@ function renderScanResult(data) {{
   const shadow = m.far_end_shadowing_ratio;
   const occText = m.occlusion_severity || '';
   const hasFarCand = (m.candidate_peaks || []).some(c => c.region === 'far_end_region');
-  const nearAdvisory = m.dsp_status === 'no_detectable_anomaly' && occText.startsWith('Near-End');
-  const farAdvisory = m.dsp_status === 'no_detectable_anomaly' && !nearAdvisory && ((shadow !== null && shadow >= 0.20) || hasFarCand);
+  const boundaryStatus = ['anomaly_suspected', 'no_detectable_anomaly'].includes(m.dsp_status);
+  const nearAdvisory = boundaryStatus && occText.startsWith('Near-End');
+  const farAdvisory = boundaryStatus && !nearAdvisory && ((shadow !== null && shadow >= 0.20) || hasFarCand || occText.startsWith('Far-End'));
   let cls = 'inconclusive', title = 'Inconclusive Scan', val = 'RETRY';
   if (m.dsp_status === 'anomaly_detected' && m.estimated_location_cm !== null) {{
     cls = 'detected';
@@ -602,6 +582,9 @@ function renderScanResult(data) {{
     cls = 'inconclusive';
     title = 'No Internal Peak — Far-End Attenuation';
     val = 'CHECK FAR END';
+  }} else if (m.dsp_status === 'anomaly_suspected') {{
+    title = 'Possible Boundary Change';
+    val = 'CHECK PIPE ENDS';
   }} else if (m.dsp_status === 'no_detectable_anomaly') {{
     cls = 'clear';
     title = 'No Detectable Anomaly';
@@ -618,9 +601,10 @@ function renderScanResult(data) {{
   document.getElementById('mSweeps').textContent = (m.quality_metrics.kept_sweeps ?? '?') + ' / ' + (m.quality_metrics.total_sweeps ?? '?');
   document.getElementById('resSummary').textContent = d.summary || '';
 
-  const ts = Date.now();
-  document.getElementById('imgSchematic').src = '/api/plot/' + encodeURIComponent(m.scan_id) + '/pipe_schematic.png?t=' + ts;
-  document.getElementById('imgSheet').src = '/api/plot/' + encodeURIComponent(m.scan_id) + '/diagnostic_sheet.png?t=' + ts;
+  await Promise.all([
+    showScanPlot('imgSchematic', m.scan_id, 'pipe_schematic.png'),
+    showScanPlot('imgSheet', m.scan_id, 'diagnostic_sheet.png'),
+  ]);
 
   const ul = document.getElementById('warnList');
   ul.innerHTML = '';
@@ -632,14 +616,17 @@ function renderScanResult(data) {{
 }}
 
 // Check if a phone calibration is already active on load
-fetch('/api/status').then(r => r.json()).then(st => {{
+apiFetch('/api/status').then(r => {{
+  if (!r.ok) throw new Error('Open the current pairing QR code on the desktop.');
+  return r.json();
+}}).then(st => {{
   if (st.calibrated) {{
     calibrated = true;
     document.getElementById('btnScan').disabled = false;
     document.getElementById('btnCap').disabled = false;
     setStatus('ok', `Active baseline loaded (L=${{st.length_cm}} cm, ${{st.sample_rate_hz}} Hz). Ready to scan or recalibrate.`);
   }}
-}}).catch(() => {{}});
+}}).catch(err => setStatus('err', err.message));
 </script>
 </body>
 </html>
@@ -654,6 +641,9 @@ def _parse_query(path: str) -> tuple[str, dict[str, str]]:
 
 def _build_configs_from_qs(qs: dict[str, str]) -> tuple[PipeGeometry, ExcitationConfig, AudioDeviceConfig]:
     fs = int(float(qs.get("fs", "48000")))
+    repetitions = int(qs.get("repetitions", "5"))
+    if not 8000 <= fs <= 192000 or not 1 <= repetitions <= 9:
+        raise ValueError("Sample rate or repetition count is outside the phone capture range.")
     geometry = PipeGeometry(
         length_cm=float(qs.get("length_cm", "50.0")),
         inner_diameter_mm=float(qs.get("diameter_mm", "25.0")),
@@ -669,10 +659,10 @@ def _build_configs_from_qs(qs: dict[str, str]) -> tuple[PipeGeometry, Excitation
         method="ess",
         f_start_hz=float(qs.get("f_start", "1000.0")),
         f_end_hz=float(qs.get("f_end", "4800.0")),
-        repetitions=int(qs.get("repetitions", "5")),
+        repetitions=repetitions,
         amplitude_dbfs=float(qs.get("amp_dbfs", "-10.0")),
     )
-    exc.validate()
+    exc.validate_for_geometry(geometry)
     track_settings: dict[str, Any] = {}
     if "track_settings" in qs:
         try:
@@ -683,16 +673,10 @@ def _build_configs_from_qs(qs: dict[str, str]) -> tuple[PipeGeometry, Excitation
     return geometry, exc, audio_cfg
 
 
-def _pad_or_trim(rec: np.ndarray, expected_len: int) -> np.ndarray:
-    if len(rec) >= expected_len:
-        return rec[:expected_len].copy()
-    out = np.zeros(expected_len, dtype=np.float64)
-    out[: len(rec)] = rec
-    return out
-
-
 class PhoneBridgeHandler(BaseHTTPRequestHandler):
     runs_dir: Path = RUNS_DIR
+    pairing_token: str = ""
+    timeout = 10.0
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
@@ -702,8 +686,17 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(raw)
+
+    def _authorize(self) -> bool:
+        authorization = self.headers.get("Authorization", "").encode("utf-8")
+        expected = f"Bearer {self.pairing_token}".encode("ascii")
+        if self.pairing_token and secrets.compare_digest(authorization, expected):
+            return True
+        self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Pair using the current desktop QR code."})
+        return False
 
     def do_GET(self) -> None:  # noqa: N802
         route, qs = _parse_query(self.path)
@@ -712,17 +705,23 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(html)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(html)
+            return
+
+        if not self._authorize():
             return
 
         if route == "/api/status":
             try:
                 cal = load_active_calibration(self.runs_dir)
+                compatible, _ = validate_calibration_compatibility(cal)
                 self._send_json(
                     HTTPStatus.OK,
                     {
-                        "calibrated": bool(cal.valid and cal.audio.host_api_name == "WebAudio-Safari"),
+                        "calibrated": bool(compatible and cal.audio.host_api_name == "WebAudio-Safari"),
                         "calibration_id": cal.calibration_id,
                         "length_cm": cal.geometry.length_cm,
                         "sample_rate_hz": cal.audio.sample_rate_hz,
@@ -741,6 +740,7 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Content-Length", str(len(pcm)))
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(pcm)
             except Exception as exc_err:
@@ -749,13 +749,15 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
 
         if route.startswith("/api/plot/"):
             parts = route[len("/api/plot/") :].split("/")
-            if len(parts) == 2 and parts[1].endswith(".png") and ".." not in parts[0] and ".." not in parts[1]:
-                img_path = self.runs_dir / "scans" / parts[0] / parts[1]
-                if img_path.is_file():
+            if len(parts) == 2 and parts[1].endswith(".png"):
+                scans = (self.runs_dir / "scans").resolve()
+                img_path = (scans / parts[0] / parts[1]).resolve()
+                if img_path.is_relative_to(scans) and img_path.is_file():
                     data = img_path.read_bytes()
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "image/png")
                     self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                     self.wfile.write(data)
                     return
@@ -766,20 +768,37 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         route, qs = _parse_query(self.path)
-        content_len = int(self.headers.get("Content-Length", "0"))
-        if content_len <= 0 or content_len > 60_000_000:
+        if not self._authorize():
+            return
+        if route not in ("/api/coupling-check", "/api/calibrate", "/api/calibrate-cap", "/api/scan"):
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        try:
+            content_len = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            content_len = 0
+        if not 0 < content_len <= 60_000_000 or content_len % 4:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid PCM payload size."})
             return
 
-        body = self.rfile.read(content_len)
-        rec = np.frombuffer(body, dtype="<f4").astype(np.float64)
-
         try:
+            body = self.rfile.read(content_len)
+            if len(body) != content_len:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Incomplete PCM upload."})
+                return
+            rec = np.frombuffer(body, dtype="<f4")
             geometry, exc, audio_cfg = _build_configs_from_qs(qs)
             det_cfg = DetectionConfig.for_geometry(geometry, webaudio=True)
             sweep = generate_excitation(exc)
             schedule = build_playback_schedule(sweep, repetitions=exc.repetitions, output_channels=1)
-            mono = _pad_or_trim(rec, len(schedule.mono_reference))
+            expected_samples = len(schedule.mono_reference)
+            if len(rec) < expected_samples or not np.all(np.isfinite(rec)):
+                self._send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {
+                    "dsp_status": "inconclusive",
+                    "error": "Inconclusive capture. The recording is short or invalid. Keep Safari open and retry.",
+                })
+                return
+            mono = rec[:expected_samples].astype(np.float64)
             raw_2d = mono[:, None].astype(np.float32)
 
             peak_abs = float(np.max(np.abs(mono))) if len(mono) else 0.0
@@ -848,6 +867,10 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
 
             if route == "/api/calibrate-cap":
                 session = load_active_calibration(self.runs_dir)
+                ok, reasons = validate_calibration_compatibility(session, geometry=geometry, excitation=exc)
+                if not ok:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Recalibrate empty pipe first: " + "; ".join(reasons)})
+                    return
                 _, cap_data = attach_cap_calibration(
                     open_session=session,
                     raw_audio=raw_2d,
@@ -935,32 +958,47 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND)
+        except TimeoutError:
+            self._send_json(HTTPStatus.REQUEST_TIMEOUT, {"error": "PCM upload timed out."})
         except Exception as exc_err:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc_err)})
 
 
-def run_server(port: int = 8502, runs_dir: Path = RUNS_DIR) -> None:
-    lan_ip = detect_lan_ip()
-    cert_path, key_path = ensure_self_signed_cert(runs_dir / ".certs", lan_ip)
-    PhoneBridgeHandler.runs_dir = runs_dir
+def run_server(port: int = 8502, runs_dir: Path = RUNS_DIR, host: str = "127.0.0.1") -> None:
+    address = IPv4Address(host)
+    if address.is_unspecified or address.is_multicast:
+        raise ValueError("Choose a specific local IPv4 interface with --host.")
+    cert_path, key_path = ensure_self_signed_cert(runs_dir / ".certs", host)
+    token = secrets.token_urlsafe(32)
 
-    server = ThreadingHTTPServer(("0.0.0.0", port), PhoneBridgeHandler)
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
-    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    class PairedHandler(PhoneBridgeHandler):
+        pairing_token = token
 
-    print("ANTRAPHON iPhone Sensor HTTPS server listening on:", flush=True)
-    print(f"  iPhone Safari URL: https://{lan_ip}:{port}", flush=True)
-    print(f"  Local URL:         https://127.0.0.1:{port}", flush=True)
-    server.serve_forever()
+    PairedHandler.runs_dir = runs_dir
+    with ThreadingHTTPServer((host, port), PairedHandler) as server:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert_path, key_path)
+        server.socket = ctx.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+
+        url = f"https://{host}:{server.server_port}"
+        pairing = runs_dir / ".phone-pairing.json"
+        payload = json.dumps({"url": url, "token": token}).encode("utf-8")
+        write_private_file(pairing, payload)
+        print(f"ANTRAPHON HTTPS bridge listening on {url}. Open the desktop pairing QR code.", flush=True)
+        try:
+            server.serve_forever()
+        finally:
+            if pairing.exists() and pairing.read_bytes() == payload:
+                pairing.unlink(missing_ok=True)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="ANTRAPHON iPhone WebAudio HTTPS companion server.")
+    parser.add_argument("--host", default="127.0.0.1", help="Local IPv4 address of the hotspot or LAN interface")
     parser.add_argument("--port", type=int, default=8502)
     parser.add_argument("--runs-dir", default=str(RUNS_DIR))
     args = parser.parse_args()
-    run_server(port=args.port, runs_dir=Path(args.runs_dir))
+    run_server(port=args.port, runs_dir=Path(args.runs_dir), host=args.host)
     return 0
 
 

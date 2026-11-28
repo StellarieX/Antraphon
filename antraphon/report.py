@@ -61,6 +61,10 @@ def generate_inspection_report_html(
         verdict_cls = "detected"
         verdict_title = "Obstruction / Discontinuity Detected"
         verdict_val = f"{float(loc_cm):.1f} cm"
+    elif status == "anomaly_suspected":
+        verdict_cls = "inconclusive"
+        verdict_title = "Possible Obstruction or Boundary Change"
+        verdict_val = "CHECK PIPE ENDS"
     elif status == "no_detectable_anomaly":
         verdict_cls = "clear"
         verdict_title = "No Detectable Internal Anomaly"

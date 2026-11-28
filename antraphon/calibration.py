@@ -7,7 +7,7 @@ import os
 import tempfile
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -199,6 +199,8 @@ def build_open_calibration(
     any pre-existing valid ``active_calibration.json`` is NEVER overwritten.
     """
     geometry.validate()
+    if mode == "live":
+        sweep.config.validate_for_geometry(geometry)
     window_pre_s = 0.005
     window_post_s = compute_window_post_s(geometry)
     segments = segment_continuous_recording(selected_mono, schedule)
@@ -488,6 +490,20 @@ def validate_calibration_compatibility(
     if not session.valid:
         reasons.append("Calibration session is marked invalid.")
 
+    if session.mode == "live":
+        try:
+            created = datetime.fromisoformat(session.created_utc)
+            if created.tzinfo is None:
+                raise ValueError("Missing time zone")
+            if datetime.now(timezone.utc) - created > timedelta(hours=24):
+                reasons.append("Calibration is older than 24 hours. Re-check the empty pipe.")
+        except ValueError:
+            reasons.append("Calibration creation time is invalid. Re-check the empty pipe.")
+        try:
+            session.excitation.validate_for_geometry(geometry or session.geometry)
+        except ValueError as error:
+            reasons.append(str(error))
+
     if live_devices is not None and session.mode == "live":
         in_matches = [
             d
@@ -550,6 +566,8 @@ def validate_calibration_compatibility(
             reasons.append("Standoff length changed since calibration.")
         if geometry.fixture_id != session.geometry.fixture_id:
             reasons.append("Fixture identifier changed since calibration.")
+        if abs(geometry.temperature_c - session.geometry.temperature_c) >= 2.0:
+            reasons.append("Pipe temperature changed by at least 2 °C. Re-check the empty pipe.")
 
     if excitation is not None:
         if excitation.method != session.excitation.method:

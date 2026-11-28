@@ -366,7 +366,11 @@ def plot_pipe_schematic(
         ax.text(
             length * 0.55,
             y0 + pipe_h / 2.0,
-            "INCONCLUSIVE SCAN — No location reported",
+            (
+                "POSSIBLE BOUNDARY CHANGE — Check pipe ends"
+                if result.dsp_status == "anomaly_suspected"
+                else "INCONCLUSIVE SCAN — No location reported"
+            ),
             ha="center",
             va="center",
             fontsize=9.5,
@@ -573,8 +577,8 @@ def build_interactive_xray_pipe(
             showarrow=False,
             font={"size": 11, "color": "#B45309"},
         )
-    elif dsp_status == "no_detectable_anomaly":
-        is_far_advisory = bool(occlusion_severity and occlusion_severity != "Clear")
+    elif dsp_status in ("no_detectable_anomaly", "anomaly_suspected"):
+        is_far_advisory = dsp_status == "anomaly_suspected" or bool(occlusion_severity and occlusion_severity != "Clear")
         fig.add_annotation(
             x=mid_valid,
             y=0.5,

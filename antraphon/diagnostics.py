@@ -159,6 +159,12 @@ def generate_offline_fallback_report(
             "Repeat the scan without moving the fixture to verify repeatability, then shift or remove "
             "the suspected obstruction (if accessible) to confirm the peak tracks physical movement."
         )
+    elif status == "anomaly_suspected":
+        summary = "Possible obstruction or boundary change. The scan cannot localize it inside the inspection window."
+        possible_explanations = [
+            "An obstruction near a pipe end or a changed termination may produce the observed reflection.",
+        ]
+        recommended_next = "Check the pipe ends or repeat the scan from the opposite end if accessible."
     elif status == "no_detectable_anomaly":
         summary = (
             "Deterministic offline summary: valid scan completed with no repeatable internal "
@@ -192,7 +198,7 @@ def generate_offline_fallback_report(
 
     occlusion = packet.get("occlusion_severity")
     shadowing = packet.get("far_end_shadowing_ratio")
-    if occlusion and status == "anomaly_detected":
+    if occlusion and status in ("anomaly_detected", "anomaly_suspected"):
         shadow_txt = f" (far-end shadowing {shadowing * 100:.0f}%)" if isinstance(shadowing, (int, float)) else ""
         observations.append(f"Empirical acoustic occlusion indicator: {occlusion}{shadow_txt}.")
 

@@ -18,7 +18,7 @@ from antraphon.dsp import (
     compute_stft_reflectogram,
 )
 
-DSPStatus = Literal["anomaly_detected", "no_detectable_anomaly", "inconclusive"]
+DSPStatus = Literal["anomaly_detected", "anomaly_suspected", "no_detectable_anomaly", "inconclusive"]
 
 
 @dataclass
@@ -759,7 +759,8 @@ def analyze_scan(
     elif strong_near is not None and strong_near.snr_sigma >= 12.0 and scan_agg.median_cancellation_db >= 14.0:
         warnings.append(
             f"Strong reflection inside near-end dead zone (~{strong_near.distance_cm:.1f} cm, {strong_near.snr_sigma:.1f} σ) "
-            "with no confirmed peak in the 9–43 cm window; scan from the opposite pipe end to confirm."
+            f"with no confirmed peak in the {near_end_excl_cm:.0f}–{far_end_start_cm:.0f} cm window; "
+            "scan from the opposite pipe end to confirm."
         )
         occlusion_note = f"Near-End Echo in Dead Zone (~{strong_near.distance_cm:.1f} cm)"
     elif far_shadowing is not None and far_shadowing >= 0.20:
@@ -788,7 +789,7 @@ def analyze_scan(
     return ScanAnalysisResult(
         scan_id=scan_id,
         mode=mode,
-        dsp_status="no_detectable_anomaly",
+        dsp_status="anomaly_suspected" if occlusion_note != "Clear" else "no_detectable_anomaly",
         estimated_location_cm=None,
         nominal_resolution_cm=nominal_resolution_cm,
         sample_spacing_cm=sample_spacing_cm,
