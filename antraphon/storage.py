@@ -191,7 +191,10 @@ def replay_saved_scan(
 
     raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
     session = CalibrationSession.from_manifest_dict(raw_meta["calibration_manifest"])
-    det_cfg = det_cfg or DetectionConfig.for_geometry(session.geometry)
+    det_cfg = det_cfg or DetectionConfig.for_geometry(
+        session.geometry,
+        webaudio=(session.audio.host_api_name == "WebAudio-Safari"),
+    )
 
     # Prefer self-contained baseline snapshot; fall back to referenced immutable calibration file
     snap_path = scan_dir / "baseline_snapshot.npz"
@@ -270,10 +273,34 @@ def replay_saved_scan(
     return result, session, raw_audio
 
 
+FRONTIER_AI_PROMPT = """You are a senior Acoustic Non-Destructive Testing (NDT) & Signal Processing specialist analyzing an exported ANTRAPHON pipe-reflectometry inspection bundle (ZIP).
+
+Inspect ALL files inside the ZIP together:
+- ai_packet.json & scan_metadata.json (authoritative DSP metrics, quality gates, geometry, calibration)
+- diagnostic_sheet.png & pipe_schematic.png (signed reflectogram, differential envelope vs threshold, distance-frequency STFT)
+
+Strict Physics & Honesty Rules:
+1. Treat `dsp_status`, `estimated_location_cm`, `repeatability_spread_cm`, `occlusion_severity`, and `far_end_shadowing_ratio` in `ai_packet.json` as authoritative. Never override an `inconclusive` or `no_detectable_anomaly` status with a guessed location.
+2. Never claim a confirmed leak, crack, corrosion, or material type unless listed in `validated_fault_classes`.
+3. Account for the near-end dead zone (`near_end_exclusion_cm`), far-end open-pipe reflection, possible reverberation multiples (`possible_reverberation_multiple`), and STFT spatial footprint (`~11.5 cm`, magnitude only).
+4. Do not invent confidence percentages or exact blockage dimensions beyond the measured data.
+
+Provide a concise, high-signal report with:
+1. Executive Verdict (`dsp_status`, location ± spread if detected, occlusion indicator, sweeps accepted)
+2. Plot & Metric Cross-Check (Signed Reflectogram, Differential Envelope vs Threshold, STFT passband)
+3. Signal Quality & Confounders (direct cancellation dB, SNR, gain alpha/drift, dead zone, cap anchor status)
+4. Ranked Physical Hypotheses (clearly labeled as unconfirmed hypotheses)
+5. Practical Next Verification Step
+"""
+
+
 def export_scan_bundle_zip(scan_dir: Path, output_zip: Path | None = None) -> Path:
-    """Package scan JSONs, PNG plots, raw WAVs, and metadata into a portable ZIP archive."""
+    """Package scan JSONs, PNG plots, raw WAVs, metadata, and Frontier AI prompt into a ZIP."""
     if not scan_dir.is_dir():
         raise FileNotFoundError(f"Scan directory does not exist: {scan_dir}")
+    prompt_path = scan_dir / "FRONTIER_AI_PROMPT.txt"
+    if not prompt_path.is_file():
+        prompt_path.write_text(FRONTIER_AI_PROMPT, encoding="utf-8")
     zip_path = output_zip or (scan_dir / f"{scan_dir.name}_bundle.zip")
     with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for file_path in sorted(scan_dir.rglob("*")):

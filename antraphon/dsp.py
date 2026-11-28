@@ -319,7 +319,17 @@ def estimate_fractional_delay(
     max_lag = max(1, min(int(max_lag_samples), len(s) - 2))
     valid_mask = np.abs(lags) <= max_lag
     valid_indices = np.flatnonzero(valid_mask)
-    local_best = int(valid_indices[np.argmax(np.abs(corr[valid_indices]))])
+    abs_best = int(valid_indices[np.argmax(np.abs(corr[valid_indices]))])
+    pos_best = int(valid_indices[np.argmax(corr[valid_indices])])
+    abs_corr_val = float(corr[abs_best])
+    pos_corr_val = float(corr[pos_best])
+    # Prefer the positive correlation peak when it is strong and close to the
+    # absolute maximum so band-limited carrier half-cycles do not falsely flip
+    # onto an adjacent negative sidelobe (while still detecting true inversions).
+    if pos_corr_val >= 0.70 and pos_corr_val >= abs(abs_corr_val) - 0.08:
+        local_best = pos_best
+    else:
+        local_best = abs_best
     coarse_lag = float(lags[local_best])
     peak_corr = float(corr[local_best])
 

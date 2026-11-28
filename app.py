@@ -51,6 +51,7 @@ from antraphon.plots import (
 )
 from antraphon.report import generate_inspection_report_html
 from antraphon.storage import (
+    FRONTIER_AI_PROMPT,
     append_verification_trial,
     create_scan_id,
     export_scan_bundle_zip,
@@ -226,7 +227,7 @@ def _render_iphone_companion_panel() -> None:
             st.markdown(f"**Scan with iPhone Camera** -> `{phone_url}`")
             st.caption(
                 "1. Open in iPhone Safari (tap *Show Details -> Visit this website* once).  \n"
-                "2. Hold the iPhone speaker & mic next to the open 20 mm pipe end and tap **Calibrate** -> **Scan**.  \n"
+                "2. Hold the iPhone speaker & mic next to the open 25 mm pipe end and tap **Calibrate** -> **Scan**.  \n"
                 "3. Results mirror automatically onto this MacBook screen."
             )
             c1, c2 = st.columns([1.4, 1.0], vertical_alignment="center")
@@ -628,8 +629,9 @@ def _render_results() -> None:
                 estimated_location_cm=result.estimated_location_cm,
                 repeatability_spread_cm=result.repeatability_spread_cm,
                 occlusion_severity=result.occlusion_severity,
+                detection_threshold=result.detection_threshold,
             )
-            st.plotly_chart(xray_fig, use_container_width=True, config={"displayModeBar": False})
+            st.plotly_chart(xray_fig, width="stretch", config={"displayModeBar": False})
         elif plots and plots.get("pipe_schematic") and plots["pipe_schematic"].is_file():
             st.image(str(plots["pipe_schematic"]), width="stretch")
 
@@ -652,11 +654,9 @@ def _render_results() -> None:
                     near_end_exclusion_cm=result.near_end_exclusion_cm,
                     estimated_location_cm=result.estimated_location_cm,
                 )
-                st.plotly_chart(refl_fig, use_container_width=True, config={"displayModeBar": False})
+                st.plotly_chart(refl_fig, width="stretch", config={"displayModeBar": False})
             elif plots and plots.get("differential_reflectogram") and plots["differential_reflectogram"].is_file():
                 st.image(str(plots["differential_reflectogram"]), width="stretch")
-            if plots and plots.get("spectral_reflectogram") and plots["spectral_reflectogram"].is_file():
-                st.image(str(plots["spectral_reflectogram"]), width="stretch")
         with v_tabs[1]:
             if plots and plots.get("diagnostic_sheet") and plots["diagnostic_sheet"].is_file():
                 st.image(str(plots["diagnostic_sheet"]), width="stretch")
@@ -692,8 +692,12 @@ def _render_results() -> None:
                                 }
                             )
                     if overlay_items:
-                        cmp_fig = build_multi_scan_comparison(overlay_items, session.geometry.length_cm)
-                        st.plotly_chart(cmp_fig, use_container_width=True, config={"displayModeBar": False})
+                        cmp_fig = build_multi_scan_comparison(
+                            overlay_items,
+                            session.geometry.length_cm,
+                            near_end_exclusion_cm=result.near_end_exclusion_cm,
+                        )
+                        st.plotly_chart(cmp_fig, width="stretch", config={"displayModeBar": False})
             else:
                 st.caption("Run at least two scans to overlay and compare acoustic signatures over time.")
         with v_tabs[3]:
@@ -768,57 +772,26 @@ def _render_results() -> None:
             s4.metric("Empty False Positives", f"{empty_fps}/{len(empty_trials)}" if empty_trials else "—")
             st.dataframe(trials, width="stretch", hide_index=True)
 
-    # Diagnostic interpretation & Export
-    st.markdown('<div class="ap-section-label">Diagnostic Report & Export</div>', unsafe_allow_html=True)
+    # Diagnostic Summary & Out-of-Pipeline Export
+    st.markdown('<div class="ap-section-label">Summary & Export</div>', unsafe_allow_html=True)
     with st.container(border=True):
-        ai_status = get_ai_runtime_status()
         packet = build_ai_measurement_packet(result, session.geometry, session.excitation)
         cached_reports: dict[str, dict[str, Any]] = st.session_state["ai_reports"]
 
-        c_opt, c_run, c_rep, c_zip = st.columns([2.1, 0.95, 1.15, 0.95], vertical_alignment="center")
-        with c_opt:
-            opt_in = st.checkbox(
-                "Send diagnostic PNG + JSON to vision model",
-                value=st.session_state["ai_opt_in"],
-                key="ai_opt_in_widget",
-                help="Raw microphone WAVs are never uploaded. Note: spectrograms can carry indirect traces of ambient speech.",
-            )
-            st.session_state["ai_opt_in"] = opt_in
-
         cached = cached_reports.get(result.scan_id)
         if cached is None:
-            img_list = [plots["diagnostic_sheet"]] if (plots and plots.get("diagnostic_sheet")) else []
             rep = run_multimodal_diagnostics(
                 packet=packet,
-                image_paths=img_list,
-                opt_in_external_upload=bool(opt_in and ai_status["ready"]),
+                image_paths=[],
+                opt_in_external_upload=False,
             )
             cached = rep.to_dict()
             cached_reports[result.scan_id] = cached
 
-        with c_run:
-            if st.button("Analyze", width="stretch"):
-                img_list = [plots["diagnostic_sheet"]] if (plots and plots.get("diagnostic_sheet")) else []
-                with st.spinner("Interpreting scan evidence..."):
-                    rep = run_multimodal_diagnostics(
-                        packet=packet,
-                        image_paths=img_list,
-                        opt_in_external_upload=opt_in,
-                    )
-                cached = rep.to_dict()
-                cached_reports[result.scan_id] = cached
-                if scan_dir and scan_dir.is_dir():
-                    (scan_dir / "ai_report.json").write_text(json.dumps(cached, indent=2), encoding="utf-8")
-                    generate_inspection_report_html(
-                        packet=packet,
-                        diagnostics=cached,
-                        plot_paths=plots,
-                        out_path=scan_dir / "inspection_report.html",
-                        calibration_id=session.calibration_id,
-                        audio_summary=f"{session.audio.input_name} -> {session.audio.output_name}",
-                    )
-
-        with c_rep:
+        c_sum, c_zip, c_rep = st.columns([2.2, 1.0, 0.9], vertical_alignment="center")
+        with c_sum:
+            st.write(cached["summary"])
+        with c_zip:
             if scan_dir and scan_dir.is_dir():
                 rep_html_path = scan_dir / "inspection_report.html"
                 if not rep_html_path.is_file():
@@ -830,6 +803,19 @@ def _render_results() -> None:
                         calibration_id=session.calibration_id,
                         audio_summary=f"{session.audio.input_name} -> {session.audio.output_name}",
                     )
+                zip_path = export_scan_bundle_zip(scan_dir)
+                st.download_button(
+                    label="Export ZIP (For AI)",
+                    data=zip_path.read_bytes(),
+                    file_name=zip_path.name,
+                    mime="application/zip",
+                    type="primary",
+                    width="stretch",
+                    help="Includes diagnostic plots, ai_packet.json, raw WAV, HTML report, and FRONTIER_AI_PROMPT.txt.",
+                )
+        with c_rep:
+            if scan_dir and scan_dir.is_dir():
+                rep_html_path = scan_dir / "inspection_report.html"
                 st.download_button(
                     label="Report (HTML)",
                     data=rep_html_path.read_bytes(),
@@ -838,29 +824,10 @@ def _render_results() -> None:
                     width="stretch",
                 )
 
-        with c_zip:
-            if scan_dir and scan_dir.is_dir():
-                zip_path = export_scan_bundle_zip(scan_dir)
-                st.download_button(
-                    label="Export ZIP",
-                    data=zip_path.read_bytes(),
-                    file_name=zip_path.name,
-                    mime="application/zip",
-                    width="stretch",
-                )
-
-        source_txt = (
-            f"External Vision Model ({cached['provider']} / {cached['model']})"
-            if cached["source"] == "multimodal_api"
-            else "Local Deterministic Summary (Offline)"
-        )
-        st.caption(f"Source: {source_txt}")
-        st.write(cached["summary"])
-
-        with st.expander("Observations, Hypotheses & Next Verification Step", expanded=False):
+        with st.expander("Detailed Findings & Frontier AI Prompt", expanded=False):
             d1, d2 = st.columns(2)
             with d1:
-                st.markdown("**Observations**")
+                st.markdown("**Key Observations**")
                 for item in cached.get("observations", []):
                     st.write(f"- {item}")
                 st.markdown("**Possible Explanations**")
@@ -870,8 +837,13 @@ def _render_results() -> None:
                 st.markdown("**Limitations**")
                 for item in cached.get("limitations", []):
                     st.write(f"- {item}")
-                st.markdown("**Recommended Next Test**")
+                st.markdown("**Next Verification Step**")
                 st.write(cached.get("recommended_next_test", ""))
+            st.markdown("---")
+            st.markdown(
+                "**External Frontier AI Analysis** — Download the ZIP above and attach it to any multimodal frontier model with this prompt (also saved inside the ZIP as `FRONTIER_AI_PROMPT.txt`):"
+            )
+            st.code(FRONTIER_AI_PROMPT.strip(), language="text")
 
 
 def main() -> None:
@@ -908,7 +880,7 @@ def main() -> None:
     if sel_out_dev.device_id not in {d.device_id for d in outputs}:
         sel_out_dev = outputs[out_default_idx]
 
-    diameter_mm = float(st.session_state.get("adv_diameter_mm", 20.0))
+    diameter_mm = float(st.session_state.get("adv_diameter_mm", 25.0))
     standoff_cm = float(st.session_state.get("adv_standoff_cm", 0.0))
     temp_c = float(st.session_state.get("adv_temp_c", 25.0))
     f_start = float(st.session_state.get("adv_f_start", 1000.0))
@@ -950,13 +922,28 @@ def main() -> None:
             st.error(f"Audio negotiation failed: {exc} (fallback also failed: {fallback_exc})")
             return
 
-    _render_masthead(
-        hw_line=f"{audio_cfg.input_name} → {audio_cfg.output_name}",
-        spec_line=(
-            f"{audio_cfg.sample_rate_hz / 1000:.1f} kHz · {diameter_mm:.0f} mm ID · "
-            f"{f_start / 1000:.1f}–{f_end / 1000:.1f} kHz {method.upper()} · {temp_c:.0f} °C"
-        ),
+    active_cal, cal_err = _try_load_active_calibration()
+    is_iphone_mirror = bool(
+        active_cal is not None and active_cal.valid and active_cal.audio.host_api_name == "WebAudio-Safari"
     )
+    if is_iphone_mirror and active_cal is not None:
+        _render_masthead(
+            hw_line="iPhone Full-Duplex Sensor (WebAudio) · Live Mirror",
+            spec_line=(
+                f"{active_cal.audio.sample_rate_hz / 1000:.1f} kHz · "
+                f"{active_cal.geometry.inner_diameter_mm:.0f} mm ID · "
+                f"{active_cal.excitation.f_start_hz / 1000:.1f}–{active_cal.excitation.f_end_hz / 1000:.1f} kHz "
+                f"{active_cal.excitation.method.upper()} · {active_cal.geometry.temperature_c:.0f} °C"
+            ),
+        )
+    else:
+        _render_masthead(
+            hw_line=f"{audio_cfg.input_name} → {audio_cfg.output_name}",
+            spec_line=(
+                f"{audio_cfg.sample_rate_hz / 1000:.1f} kHz · {diameter_mm:.0f} mm ID · "
+                f"{f_start / 1000:.1f}–{f_end / 1000:.1f} kHz {method.upper()} · {temp_c:.0f} °C"
+            ),
+        )
     if audio_fallback_note:
         st.warning(audio_fallback_note)
 
@@ -964,11 +951,12 @@ def main() -> None:
     with st.container(border=True):
         col_len, col_cal, col_scan = st.columns([1.15, 1.4, 1.45], vertical_alignment="bottom")
         with col_len:
+            default_len = float(active_cal.geometry.length_cm) if (is_iphone_mirror and active_cal is not None) else 50.0
             length_cm = st.number_input(
                 "Pipe Length (cm)",
                 min_value=15.0,
                 max_value=1000.0,
-                value=50.0,
+                value=default_len,
                 step=1.0,
             )
 
@@ -991,10 +979,9 @@ def main() -> None:
         )
         det_cfg = DetectionConfig.for_geometry(geometry)
 
-        active_cal, cal_err = _try_load_active_calibration()
         cal_ready = False
         compat_reasons: list[str] = []
-        if active_cal is not None:
+        if active_cal is not None and not is_iphone_mirror:
             cal_ready, compat_reasons = validate_calibration_compatibility(
                 active_cal,
                 audio_cfg=audio_cfg,
@@ -1020,7 +1007,16 @@ def main() -> None:
             )
 
         # Single crisp telemetry bar
-        if cal_ready and active_cal is not None:
+        if is_iphone_mirror and active_cal is not None:
+            cap_tag = " · CAP ANCHORED" if (active_cal.cap and active_cal.cap.cap_valid) else " · OPEN BASELINE"
+            st.markdown(
+                f'<div class="ap-status-bar">'
+                f'<span><span class="ap-dot ap-dot-ready"></span>Connected via <strong>iPhone Sensor</strong> — trigger scans from Safari (results mirror here automatically).</span>'
+                f'<span class="ap-mono">L={active_cal.geometry.length_cm:.0f} cm{cap_tag} · IPHONE LIVE</span>'
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+        elif cal_ready and active_cal is not None:
             cap_tag = " · CAP ANCHORED" if (active_cal.cap and active_cal.cap.cap_valid) else " · OPEN BASELINE"
             st.markdown(
                 f'<div class="ap-status-bar">'
@@ -1178,7 +1174,7 @@ def main() -> None:
 
     # Tucked-away Settings & Tools Drawer at the bottom
     with st.expander("Instrument Settings & Calibration Tools", expanded=False):
-        st.caption("Optional overrides — defaults are pre-configured for a 50 cm × 20 mm pipe at 25 °C.")
+        st.caption("Optional overrides — defaults are pre-configured for a 50 cm × 25 mm pipe at 25 °C.")
         a1, a2 = st.columns(2)
         with a1:
             st.selectbox(

@@ -261,8 +261,15 @@ class DetectionConfig:
     validated_fault_classes: list[str] = field(default_factory=list)
 
     @classmethod
-    def for_geometry(cls, geometry: PipeGeometry) -> DetectionConfig:
-        """Return detection parameters adapted to pipe length (e.g. short <=75 cm pipes)."""
+    def for_geometry(cls, geometry: PipeGeometry, webaudio: bool = False) -> DetectionConfig:
+        """Return detection parameters adapted to pipe length and capture backend.
+
+        When ``webaudio=True`` (mobile Safari Web Audio), widens scalar direct-window
+        ``gain_bounds`` to tolerate OS-enforced automatic gain control (AGC) shifts
+        between calibration and scan while keeping strict waveform correlation,
+        polarity, and direct-window cancellation gates intact.
+        """
+        gain_bounds = (0.08, 12.0) if webaudio else (0.5, 2.0)
         if geometry.length_cm <= 75.0:
             # On a 50 cm pipe, a 25 cm reflection arrives at ~1.45 ms; keep the direct
             # alignment window tightly around t=0 so internal echoes never skew gain/alignment.
@@ -271,11 +278,12 @@ class DetectionConfig:
                 far_end_margin_cm=6.0,
                 direct_window_pre_ms=0.45,
                 direct_window_post_ms=0.45,
+                gain_bounds=gain_bounds,
                 stft_nperseg_48k=32,
                 stft_hop=2,
                 stft_nfft=256,
             )
-        return cls()
+        return cls(gain_bounds=gain_bounds)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

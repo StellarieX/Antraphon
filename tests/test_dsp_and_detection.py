@@ -634,4 +634,38 @@ def test_occlusion_severity_full_vs_partial_blockage_and_clear() -> None:
     assert res_part.far_end_shadowing_ratio is not None and res_part.far_end_shadowing_ratio < 0.35
 
 
+def test_webaudio_agc_gain_bounds_and_positive_peak_lock() -> None:
+    """Verify WebAudio gain_bounds accept clean AGC-scaled sweeps and avoid false polarity flips."""
+    fs = 48000
+    n = 1200
+    t = (np.arange(n) - 240) / fs
+    direct = np.exp(-0.5 * (t / 0.00022) ** 2) * np.cos(2 * np.pi * 2800.0 * t)
+    direct_slice = compute_direct_window_slice(t, pre_ms=0.45, post_ms=0.45)
+
+    geom = PipeGeometry(length_cm=50.0, inner_diameter_mm=20.0)
+    det_desktop = DetectionConfig.for_geometry(geom, webaudio=False)
+    det_webaudio = DetectionConfig.for_geometry(geom, webaudio=True)
+
+    # Simulate iOS Safari AGC reducing mic gain to 0.16x while preserving clean waveform shape
+    agc_sig = 0.16 * fractional_shift(direct, 0.7)
+    res_desktop = align_and_scale_sweep(
+        agc_sig, t, direct, direct_slice, gain_bounds=det_desktop.gain_bounds, fs=fs
+    )
+    res_webaudio = align_and_scale_sweep(
+        agc_sig, t, direct, direct_slice, gain_bounds=det_webaudio.gain_bounds, fs=fs
+    )
+    assert not res_desktop.valid  # Desktop native PortAudio keeps tight [0.5, 2.0] guard
+    assert res_webaudio.valid
+    assert res_webaudio.cancellation_db > 25.0
+
+    # True polarity inversion must still be rejected
+    inv_sig = -0.8 * direct
+    res_inv = align_and_scale_sweep(
+        inv_sig, t, direct, direct_slice, gain_bounds=det_webaudio.gain_bounds, fs=fs
+    )
+    assert not res_inv.valid
+    assert res_inv.polarity_reversed
+
+
+
 

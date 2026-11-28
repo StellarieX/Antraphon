@@ -154,6 +154,7 @@ def _draw_spectral_reflectogram(
     geometry: PipeGeometry,
     excitation: ExcitationConfig,
     fig: plt.Figure,
+    panel_prefix: str = "3. ",
 ) -> None:
     smap = result.spectral_map
     dist = smap.distance_cm
@@ -199,8 +200,9 @@ def _draw_spectral_reflectogram(
     ax.set_xlabel("Estimated distance from pipe entrance (cm)")
     ax.set_ylabel("Frequency (kHz)")
     ax.set_title(
-        f"3. Distance-Frequency Spectral Reflectogram (Hann n={smap.nperseg}, "
-        f"~{smap.window_footprint_cm:.1f} cm window, unpadded df={smap.unpadded_df_hz:.0f} Hz; magnitude only)"
+        f"{panel_prefix}Distance-Frequency Spectral Reflectogram (Hann n={smap.nperseg}, "
+        f"~{smap.window_footprint_cm:.1f} cm window, df={smap.unpadded_df_hz:.0f} Hz; magnitude only)",
+        fontsize=9.5,
     )
     ax.legend(loc="upper right", fontsize=7.5, framealpha=0.85)
 
@@ -241,9 +243,9 @@ def plot_spectral_reflectogram(
 ) -> Path:
     _apply_style()
     fig, ax = plt.subplots(figsize=(10, 3.8), dpi=160)
-    _draw_spectral_reflectogram(ax, result, geometry, excitation, fig)
+    _draw_spectral_reflectogram(ax, result, geometry, excitation, fig, panel_prefix="")
     _add_mode_badge(fig, result.mode, result.scan_id)
-    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    fig.tight_layout(rect=(0, 0, 1, 0.90))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=160)
     plt.close(fig)
@@ -455,15 +457,32 @@ def build_interactive_xray_pipe(
     estimated_location_cm: float | None,
     repeatability_spread_cm: float | None = None,
     occlusion_severity: str | None = None,
+    detection_threshold: float | None = None,
 ) -> Any:
-    """Build an interactive Plotly longitudinal Acoustic X-Ray view of the pipe."""
+    """Build an interactive Plotly longitudinal Acoustic X-Ray view of the pipe.
+
+    Masks the near-end dead zone out of the color normalization and scales intensity
+    against the detection threshold so empty or inconclusive pipes never show
+    misleading red hotspots.
+    """
     import plotly.graph_objects as go
 
+    excl = min(max(0.0, near_end_exclusion_cm), length_cm)
     mask = (distance_cm >= 0.0) & (distance_cm <= length_cm)
     x_grid = distance_cm[mask] if np.any(mask) else np.linspace(0.0, length_cm, 60)
-    env_vals = h_delta_envelope[mask] if np.any(mask) else np.zeros_like(x_grid)
-    peak = max(float(np.max(env_vals)) if len(env_vals) else 1.0, 1e-9)
-    norm_env = np.clip(env_vals / peak, 0.0, 1.0)
+    env_vals = h_delta_envelope[mask].astype(np.float64) if np.any(mask) else np.zeros_like(x_grid)
+
+    valid_mask = x_grid >= excl
+    norm_env = np.full_like(env_vals, np.nan, dtype=np.float64)
+    if dsp_status == "inconclusive":
+        # Do not paint unvalidated energy hotspots when capture gates failed
+        norm_env[valid_mask] = 0.0
+    elif np.any(valid_mask):
+        valid_vals = env_vals[valid_mask]
+        valid_peak = float(np.max(valid_vals))
+        thresh_floor = (1.5 * float(detection_threshold)) if (detection_threshold and detection_threshold > 0) else 0.0
+        scale = max(valid_peak, thresh_floor, 1e-9)
+        norm_env[valid_mask] = np.clip(valid_vals / scale, 0.0, 1.0)
 
     # 2-row heatmap strip representing longitudinal internal reflection energy
     z_strip = np.vstack([norm_env, norm_env])
@@ -475,9 +494,9 @@ def build_interactive_xray_pipe(
             z=z_strip,
             colorscale=[
                 [0.0, "#F8FAFC"],
-                [0.25, "#E2E8F0"],
-                [0.55, "#F59E0B"],
-                [0.82, "#DC2626"],
+                [0.35, "#E2E8F0"],
+                [0.65, "#F59E0B"],
+                [0.85, "#DC2626"],
                 [1.0, "#7F1D1D"],
             ],
             zmin=0.0,
@@ -487,34 +506,64 @@ def build_interactive_xray_pipe(
                 "title": "Echo Energy",
                 "thickness": 10,
                 "len": 0.85,
-                "tickvals": [0.0, 0.5, 1.0],
-                "ticktext": ["Low", "Mid", "Peak"],
+                "tickvals": [0.0, 0.65, 1.0],
+                "ticktext": ["Quiet", "Threshold", "Strong"],
             },
             hovertemplate="Distance: %{x:.1f} cm<br>Relative echo intensity: %{z:.2f}<extra></extra>",
         )
     )
 
-    # Pipe walls (top & bottom horizontal lines)
-    fig.add_shape(type="rect", x0=0, x1=length_cm, y0=0.0, y1=1.0, line={"color": "#111111", "width": 2.5}, fillcolor="rgba(0,0,0,0)")
-
-    # Near-end dead zone overlay
-    excl = min(max(0.0, near_end_exclusion_cm), length_cm)
+    # Near-end dead zone mask (solid neutral band so direct blast never looks like a blockage)
     if excl > 0.0:
-        fig.add_vrect(
+        fig.add_shape(
+            type="rect",
             x0=0.0,
             x1=excl,
-            fillcolor="rgba(161, 161, 170, 0.25)",
-            line_width=0,
-            annotation_text="Dead zone",
-            annotation_position="bottom left",
-            annotation_font={"size": 10, "color": "#52525B"},
+            y0=0.0,
+            y1=1.0,
+            fillcolor="#ECECE8",
+            line={"color": "#D4D4CE", "width": 1},
+        )
+        fig.add_annotation(
+            x=excl / 2.0,
+            y=0.5,
+            text="Dead zone",
+            showarrow=False,
+            font={"size": 10, "color": "#57534E"},
         )
 
-    if dsp_status == "anomaly_detected" and estimated_location_cm is not None:
+    # Pipe walls (drawn on top of heatmap & dead zone)
+    fig.add_shape(
+        type="rect",
+        x0=0,
+        x1=length_cm,
+        y0=0.0,
+        y1=1.0,
+        line={"color": "#111111", "width": 2.5},
+        fillcolor="rgba(0,0,0,0)",
+    )
+
+    if dsp_status == "inconclusive":
+        fig.add_annotation(
+            x=(excl + length_cm) / 2.0,
+            y=0.5,
+            text="Inconclusive capture — retry scan",
+            showarrow=False,
+            font={"size": 11, "color": "#B45309"},
+        )
+    elif dsp_status == "no_detectable_anomaly":
+        fig.add_annotation(
+            x=(excl + length_cm) / 2.0,
+            y=0.5,
+            text="Clear inspection zone",
+            showarrow=False,
+            font={"size": 11, "color": "#0F766E"},
+        )
+    elif dsp_status == "anomaly_detected" and estimated_location_cm is not None:
         spread = repeatability_spread_cm or 0.0
         if spread > 0.2:
             fig.add_vrect(
-                x0=max(0.0, estimated_location_cm - spread / 2.0),
+                x0=max(excl, estimated_location_cm - spread / 2.0),
                 x1=min(length_cm, estimated_location_cm + spread / 2.0),
                 fillcolor="rgba(185, 28, 28, 0.16)",
                 line_width=0,
@@ -538,7 +587,7 @@ def build_interactive_xray_pipe(
         margin={"l": 20, "r": 20, "t": 38, "b": 38},
         paper_bgcolor="#FFFFFF",
         plot_bgcolor="#FFFFFF",
-        xaxis={"title": "Distance from pipe entrance (cm)", "range": [-1.5, length_cm + 2.0], "showgrid": True, "gridcolor": "#F1F1EE"},
+        xaxis={"title": "Distance from pipe entrance (cm)", "range": [-1.0, length_cm + 1.5], "showgrid": True, "gridcolor": "#F1F1EE"},
         yaxis={"visible": False, "range": [-0.08, 1.08]},
     )
     return fig
@@ -553,13 +602,19 @@ def build_interactive_reflectogram(
     near_end_exclusion_cm: float,
     estimated_location_cm: float | None = None,
 ) -> Any:
-    """Build an interactive hoverable Plotly differential reflectogram."""
+    """Build an interactive hoverable Plotly differential reflectogram framed to the pipe."""
     import plotly.graph_objects as go
 
-    mask = (distance_cm >= -5.0) & (distance_cm <= length_cm + 15.0)
+    x_max = length_cm + 5.0
+    mask = (distance_cm >= 0.0) & (distance_cm <= x_max)
     x = distance_cm[mask]
     y_signed = h_delta[mask]
     y_env = h_delta_envelope[mask]
+
+    # Auto-scale Y to valid interior region so dead-zone leakage does not squash internal echoes
+    interior_mask = (x >= max(0.0, near_end_exclusion_cm)) & (x <= length_cm + 2.0)
+    interior_peak = float(np.max(y_env[interior_mask])) if np.any(interior_mask) else 0.0
+    y_lim = max(interior_peak * 1.25, detection_threshold * 1.45, 1e-4)
 
     fig = go.Figure()
     fig.add_trace(
@@ -593,19 +648,42 @@ def build_interactive_reflectogram(
         annotation_font={"size": 10, "color": "#B45309"},
     )
     if near_end_exclusion_cm > 0:
-        fig.add_vrect(x0=0.0, x1=near_end_exclusion_cm, fillcolor="rgba(253, 230, 138, 0.25)", line_width=0)
-    fig.add_vline(x=length_cm, line_dash="dot", line_color="#71717A", line_width=1.2)
+        fig.add_vrect(
+            x0=0.0,
+            x1=near_end_exclusion_cm,
+            fillcolor="rgba(161, 161, 170, 0.18)",
+            line_width=0,
+            annotation_text="Dead zone",
+            annotation_position="top left",
+            annotation_font={"size": 9, "color": "#57534E"},
+        )
+    fig.add_vline(
+        x=length_cm,
+        line_dash="dot",
+        line_color="#71717A",
+        line_width=1.2,
+        annotation_text="Pipe end",
+        annotation_position="top left",
+        annotation_font={"size": 9, "color": "#71717A"},
+    )
     if estimated_location_cm is not None:
-        fig.add_vline(x=estimated_location_cm, line_color="#0F766E", line_width=1.6)
+        fig.add_vline(
+            x=estimated_location_cm,
+            line_color="#0F766E",
+            line_width=1.8,
+            annotation_text=f" {estimated_location_cm:.1f} cm",
+            annotation_position="top right",
+            annotation_font={"size": 10, "color": "#0F766E"},
+        )
 
     fig.update_layout(
         title={"text": "Differential Reflectogram (Interactive)", "font": {"size": 13, "color": "#111111"}, "x": 0.01},
         height=310,
-        margin={"l": 45, "r": 20, "t": 38, "b": 40},
+        margin={"l": 48, "r": 20, "t": 38, "b": 40},
         paper_bgcolor="#FFFFFF",
         plot_bgcolor="#FAFAFA",
-        xaxis={"title": "Estimated distance (cm)", "gridcolor": "#ECECE8"},
-        yaxis={"title": "Differential amplitude", "gridcolor": "#ECECE8"},
+        xaxis={"title": "Distance from pipe entrance (cm)", "range": [0.0, x_max], "gridcolor": "#ECECE8"},
+        yaxis={"title": "Differential amplitude", "range": [-y_lim, y_lim], "gridcolor": "#ECECE8"},
         legend={"orientation": "h", "yanchor": "bottom", "y": 1.01, "xanchor": "right", "x": 1.0},
     )
     return fig
@@ -614,16 +692,22 @@ def build_interactive_reflectogram(
 def build_multi_scan_comparison(
     scans: list[dict[str, Any]],
     length_cm: float,
+    near_end_exclusion_cm: float = 0.0,
 ) -> Any:
-    """Overlay differential envelopes of two or more scans to visualize movement or progression."""
+    """Overlay differential envelopes of two or more scans, scaled to the valid pipe interior."""
     import plotly.graph_objects as go
 
     palette = ["#111111", "#B91C1C", "#0F766E", "#2563EB"]
+    x_max = length_cm + 5.0
+    interior_peaks: list[float] = []
     fig = go.Figure()
     for idx, item in enumerate(scans):
         dist = np.asarray(item["distance_cm"], dtype=np.float64)
         env = np.asarray(item["h_delta_envelope"], dtype=np.float64)
-        mask = (dist >= 0.0) & (dist <= length_cm + 10.0)
+        mask = (dist >= 0.0) & (dist <= x_max)
+        interior = (dist >= max(0.0, near_end_exclusion_cm)) & (dist <= length_cm + 2.0)
+        if np.any(interior):
+            interior_peaks.append(float(np.max(env[interior])))
         color = palette[idx % len(palette)]
         fig.add_trace(
             go.Scatter(
@@ -635,15 +719,34 @@ def build_multi_scan_comparison(
                 hovertemplate="%{fullData.name}<br>x=%{x:.1f} cm<br>env=%{y:.5f}<extra></extra>",
             )
         )
-    fig.add_vline(x=length_cm, line_dash="dot", line_color="#71717A", line_width=1.1)
+    if near_end_exclusion_cm > 0.0:
+        fig.add_vrect(
+            x0=0.0,
+            x1=near_end_exclusion_cm,
+            fillcolor="rgba(161, 161, 170, 0.18)",
+            line_width=0,
+            annotation_text="Dead zone",
+            annotation_position="top left",
+            annotation_font={"size": 9, "color": "#57534E"},
+        )
+    fig.add_vline(
+        x=length_cm,
+        line_dash="dot",
+        line_color="#71717A",
+        line_width=1.1,
+        annotation_text="Pipe end",
+        annotation_position="top left",
+        annotation_font={"size": 9, "color": "#71717A"},
+    )
+    y_top = max(max(interior_peaks, default=0.0) * 1.25, 1e-4)
     fig.update_layout(
         title={"text": "Multi-Scan Differential Comparison", "font": {"size": 13, "color": "#111111"}, "x": 0.01},
         height=310,
-        margin={"l": 45, "r": 20, "t": 38, "b": 40},
+        margin={"l": 48, "r": 20, "t": 38, "b": 40},
         paper_bgcolor="#FFFFFF",
         plot_bgcolor="#FAFAFA",
-        xaxis={"title": "Estimated distance (cm)", "gridcolor": "#ECECE8"},
-        yaxis={"title": "Differential envelope", "gridcolor": "#ECECE8"},
+        xaxis={"title": "Distance from pipe entrance (cm)", "range": [0.0, x_max], "gridcolor": "#ECECE8"},
+        yaxis={"title": "Differential envelope", "range": [0.0, y_top], "gridcolor": "#ECECE8"},
         legend={"orientation": "h", "yanchor": "bottom", "y": 1.01, "xanchor": "right", "x": 1.0},
     )
     return fig

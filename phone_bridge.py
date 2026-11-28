@@ -318,7 +318,7 @@ def _build_phone_html() -> str:
     </div>
     <div>
       <label for="diameterMm">Inner Diameter (mm)</label>
-      <input id="diameterMm" type="number" step="1" value="20" min="5" max="300" />
+      <input id="diameterMm" type="number" step="1" value="25" min="5" max="300" />
     </div>
   </div>
 
@@ -327,7 +327,7 @@ def _build_phone_html() -> str:
 
   <div class="status" id="statusBox">
     <span class="dot" id="statusDot"></span>
-    <span id="statusText">Rest iPhone &amp; open 20 mm pipe on a flat desk (~5 mm gap, 50–70% volume), then tap <strong>1. Calibrate Empty Pipe</strong>.</span>
+    <span id="statusText">Rest iPhone &amp; open 25 mm pipe on a flat desk (~5 mm gap, 50–70% volume), then tap <strong>1. Calibrate Empty Pipe</strong>.</span>
   </div>
 
   <details style="margin-top: 12px;">
@@ -349,7 +349,7 @@ def _build_phone_html() -> str:
       </div>
       <div>
         <label for="fEnd">Sweep End (Hz)</label>
-        <input id="fEnd" type="number" step="100" value="8000" />
+        <input id="fEnd" type="number" step="100" value="4800" />
       </div>
     </div>
     <div class="row">
@@ -639,7 +639,7 @@ def _build_configs_from_qs(qs: dict[str, str]) -> tuple[PipeGeometry, Excitation
     fs = int(float(qs.get("fs", "48000")))
     geometry = PipeGeometry(
         length_cm=float(qs.get("length_cm", "50.0")),
-        inner_diameter_mm=float(qs.get("diameter_mm", "20.0")),
+        inner_diameter_mm=float(qs.get("diameter_mm", "25.0")),
         standoff_cm=float(qs.get("standoff_cm", "0.0")),
         temperature_c=float(qs.get("temp_c", "25.0")),
         temperature_assumed=False,
@@ -651,7 +651,7 @@ def _build_configs_from_qs(qs: dict[str, str]) -> tuple[PipeGeometry, Excitation
         sample_rate_hz=fs,
         method="ess",
         f_start_hz=float(qs.get("f_start", "1000.0")),
-        f_end_hz=float(qs.get("f_end", "8000.0")),
+        f_end_hz=float(qs.get("f_end", "4800.0")),
         repetitions=int(qs.get("repetitions", "5")),
         amplitude_dbfs=float(qs.get("amp_dbfs", "-10.0")),
     )
@@ -759,7 +759,7 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
 
         try:
             geometry, exc, audio_cfg = _build_configs_from_qs(qs)
-            det_cfg = DetectionConfig.for_geometry(geometry)
+            det_cfg = DetectionConfig.for_geometry(geometry, webaudio=True)
             sweep = generate_excitation(exc)
             schedule = build_playback_schedule(sweep, repetitions=exc.repetitions, output_channels=1)
             mono = _pad_or_trim(rec, len(schedule.mono_reference))
@@ -838,7 +838,7 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
                     schedule=schedule,
                     sweep=sweep,
                     audio_cfg=session.audio,
-                    det_cfg=DetectionConfig.for_geometry(session.geometry),
+                    det_cfg=DetectionConfig.for_geometry(session.geometry, webaudio=True),
                     runs_dir=self.runs_dir,
                     activate=True,
                 )
@@ -857,7 +857,7 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
                     )
                     return
 
-                scan_det_cfg = DetectionConfig.for_geometry(session.geometry)
+                scan_det_cfg = DetectionConfig.for_geometry(session.geometry, webaudio=True)
                 segments = segment_continuous_recording(mono, schedule)
                 clip_flags = [
                     bool(
