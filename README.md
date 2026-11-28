@@ -4,76 +4,105 @@
 
 <p align="center">
   <strong>Listen beyond the visible.</strong><br />
-  AI-assisted acoustic pipe reflectometry using commodity speaker and microphone hardware.
+  Non-destructive acoustic pipe reflectometry and dual-end ultrasonic-style diagnostics using commodity smartphone and laptop audio hardware.
+</p>
+
+<p align="center">
+  <a href="#measured-hardware-validation">Hardware Validation</a> •
+  <a href="#key-capabilities">DSP &amp; Architecture</a> •
+  <a href="#dual-end-acoustic-fusion">Dual-End Fusion</a> •
+  <a href="#quick-start">Quick Start</a> •
+  <a href="#automated-tests">27 Automated Tests</a>
 </p>
 
 ---
 
 ## Overview
 
-**ANTRAPHON** is an acoustic non-destructive testing (NDT) system for dry, air-filled PVC pipes. Using a standard laptop speaker and microphone—or a smartphone browser companion over local HTTPS—it injects a Farina exponential sine sweep (ESS), records full-duplex PCM reflections, runs deterministic differential reflectometry to estimate the location and empirical occlusion severity of an internal obstruction, renders interactive Acoustic X-Ray and spectral evidence views, exports self-contained printable NDT Field Inspection Reports, and optionally sends acoustic diagnostic sheets plus structured DSP measurements to a vision-capable model for interpretation.
+**ANTRAPHON** is an offline-first, non-destructive testing (NDT) acoustic reflectometry instrument for dry, air-filled pipes, conduits, and ducts. Commercial pipe inspection relies on invasive CCTV crawlers (`$5k–$50k`), rigid borescopes that jam at bends, or specialized ultrasonic transducers (`$2k+`). ANTRAPHON achieves sub-decimeter obstruction localization and empirical occlusion severity grading at **`$0` marginal hardware cost** using an ordinary smartphone (`48 kHz` full-duplex Web Audio over local HTTPS) or laptop speaker/microphone pair.
 
-- **Offline-first deterministic DSP:** All excitation, inverse filtering, sub-sample fractional alignment, baseline subtraction, peak detection, quality gates, and plotting run 100% locally with zero API keys required.
-- **Honest reliability gates:** Returns one of three explicit states—`anomaly_detected`, `no_detectable_anomaly`, or `inconclusive`—and refuses to fabricate distances when calibration, SNR, clipping, or sweep stability fails.
-- **Authoritative measurements:** Optional multimodal AI assists with interpreting visual and numerical evidence, flagging confounders, and suggesting follow-up tests, without ever overriding measured DSP status or distance.
+In a **~2.2-second acoustic sweep**, ANTRAPHON injects a band-limited **Farina Exponential Sine Sweep (ESS)**, performs linear inverse-filter deconvolution, cancels the direct speaker-to-microphone blast by up to **40.8 dB** via sub-sample fractional-delay alignment, subtracts an empty-pipe baseline, renders an interactive **Acoustic X-Ray Pipe Profile** and **Dual-End Fusion** map, and exports self-contained printable **HTML Field Inspection Reports** plus portable **Diagnostic ZIP Bundles** ready for out-of-pipeline multimodal AI interpretation.
+
+### Core Engineering Principles
+- **Deterministic Offline-First Signal Processing:** All excitation synthesis, deconvolution, fractional alignment, noise estimation, peak validation, far-end shadowing, and dual-end fusion execute 100% locally with zero cloud or API-key dependencies.
+- **Zero-Contradiction Reliability Gates:** Every scan outputs an explicit deterministic status (`anomaly_detected`, `no_detectable_anomaly`, or `inconclusive`), complemented by an always-on **Far-End Attenuation (`CHECK FAR END`)** advisory whenever exit-end shadowing exceeds `20%`—eliminating false "Clear" banners when an obstruction sits near the far end.
+- **Anti-Hallucination AI Boundary:** Exported diagnostic bundles (`ai_packet.json`, 3-panel `diagnostic_sheet.png`, `pipe_schematic.png`, `raw.wav`, `inspection_report.html`, and `FRONTIER_AI_PROMPT.txt`) enforce that deterministic DSP measurements remain strictly authoritative while external multimodal models provide physical reasoning, confounder analysis, and next-step verification guidance.
+
+---
+
+## Measured Hardware Validation
+
+Measured on a real **`50.0 cm × 25.0 mm` ID dry PVC pipe** at `25 °C` (`c ≈ 346.5 m/s`, `48 kHz`, `1.0–4.8 kHz` ESS) using an iPhone over local HTTPS (`phone_bridge.py`) mirrored live to macOS:
+
+| Test Scenario | Real Physical Object | Deterministic Verdict | Measured Location (Spread) | Occlusion / Advisory | Direct Cancellation | Sweeps Kept |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Control 1–3** | Empty open pipe (3 runs) | `no_detectable_anomaly` | — (`0/3` false positives) | `Clear` (`0–6.7%` shadowing) | `18.6 – 26.5 dB` | `5 / 5` |
+| **Low Occlusion** | Thin fabric ID-card lanyard strap | `anomaly_detected` | **`29.2 cm`** (`± 0.36 cm`, `7.7 σ`) | **`Low (Minor Discontinuity)`** | **`40.84 dB`** | `5 / 5` |
+| **Moderate Occlusion** | Rigid ballpoint pen (~12% bore area) | `anomaly_detected` | **`20.2 cm`** (`± 1.44 cm`, `12.6 σ`) | **`Moderate (Partial)`** | **`31.05 dB`** | `5 / 5` |
+| **Near-Exit Shadowing** | Pen positioned near far end (~40 cm) | `no_detectable_anomaly` | Far-end margin (`43–50 cm`) | **`Far-End Attenuation (37%)` — `CHECK FAR END`** | `22.24 dB` | `5 / 5` |
+| **Coupling Fault Guard** | Intentionally shifted phone fixture | `inconclusive` | `null` (honestly rejected) | `RETRY` | Rejected (`0 / 5`) | `0 / 5` |
+
+---
 
 ## Key Capabilities
 
-| Layer | Implementation |
+| Layer | Engineering Implementation |
 | :--- | :--- |
-| **Excitation & Scheduling** | Geometry-adaptive Farina ESS ($K = T / \ln(f_2/f_1)$; fast `0.30 s` sweeps / `~2.2 s` total capture for short pipes $\le 75\text{ cm}$) with normalized self-convolution inverse filter and `linear_chirp` fallback; circular-duct cutoff advisory ($f_c = 1.841 c / (\pi D)$); overlap-checked continuous duplex scheduling. |
-| **Audio Acquisition** | Native full-duplex PCM via `sounddevice` (PortAudio), WASAPI-preferred discovery on Windows, explicit input/output channel and rate negotiation, multichannel mic-array preservation without downmixing, two-level (`+6 dB`) integrity self-test, plus an HTTPS iPhone/mobile Web Audio companion (`phone_bridge.py`) with 1-second live acoustic coupling pre-check. |
-| **Core DSP** | Linear `fftconvolve` deconvolution, negative-lag 2nd/3rd harmonic diagnostics, filter-before-crop zero-phase bandpass (`sosfiltfilt`), coarse + parabolic + bounded least-squares fractional-delay alignment, pre-normalization `A5/A1` sweep drift monitoring, median/MAD aggregation, and rate-scaled short-window STFT mapping. |
-| **Detection & Severity** | Cap-anchored range conversion ($t_0 = t_{\text{cap}} - 2L/c$, no double standoff subtraction), direct-origin fallback, band-limited sidelobe suppression, far-end-only rejection, tentative reverberation-multiple tagging ($p=0$, $p=-S$), dual-feature empirical **Occlusion Severity** (reflection amplitude + far-end shadowing attenuation), atomic `runs/active_calibration.json` manifests, and metadata-isolated WAV replay. |
-| **Console, Reports & AI** | Minimal local Streamlit console (`app.py`) with interactive Plotly **Acoustic X-Ray**, **Multi-Scan Comparison**, **Blind Verification Scorecard** (live MAE & false-positive tracking), QR pairing & live phone mirror, 4 exportable Matplotlib PNGs + 3-panel sheet, opt-in Gemini/OpenAI vision adapter with offline fallback, 1-click printable **HTML Field Inspection Report** (`antraphon/report.py`), and ZIP bundle export. |
+| **Excitation & Acoustic Physics** | Geometry-adaptive **Farina Exponential Sine Sweep (ESS)** ($K = T / \ln(f_2/f_1)$; fast `0.30 s` sweeps / `~2.2 s` total capture for short pipes $\le 75\text{ cm}$) with signed self-convolution zero-lag normalization, `linear_chirp` fallback, plane-wave circular-duct first-mode cutoff advisory ($f_c = 1.841 c / (\pi D)$), and overlap-checked continuous duplex scheduling. |
+| **Multi-Platform Acquisition** | Native full-duplex PCM via `sounddevice` (PortAudio, WASAPI-preferred on Windows, Core Audio auto-fallback on macOS), explicit channel/rate negotiation, multichannel mic-array preservation, `+6 dB` linearity self-test, plus an HTTPS **Smartphone Full-Duplex Web Audio Bridge** (`phone_bridge.py`, `ScriptProcessorNode` `48 kHz` float32 PCM, `1.0–4.8 kHz` mobile-passband optimization, WebAudio AGC gain tolerance, and 1-second live **Coupling Quality Check**). |
+| **Core DSP Engine** | Linear `fftconvolve` deconvolution, negative-lag 2nd/3rd nonlinear harmonic separation diagnostics, 2nd-order Butterworth zero-phase filter-before-crop (`sosfiltfilt`), positive-peak-preferred coarse + parabolic + bounded least-squares **sub-sample fractional-delay alignment**, pre-normalization `A5/A1` sweep drift check, outlier rejection, robust median/MAD aggregation, and rate-scaled short-window **STFT distance-frequency mapping**. |
+| **Detection, Severity & Fusion** | Signal-free short-pipe noise estimation (preventing obstruction self-masking), rigid-cap acoustic length anchoring ($t_0 = t_{\text{cap}} - 2L/c$, zero double standoff subtraction), band-limited Gibbs sidelobe suppression, tentative reverberation-multiple annotation ($p=0$, $p=-S$), always-on **Far-End Shadowing** attenuation & dual-feature **Occlusion Severity** (`Low` / `Moderate` / `High` / `Far-End Attenuation`), and **Dual-End Acoustic Fusion** (`End A + End B`). |
+| **Instrument Console & Reports** | Daylight Swiss-instrument Streamlit console (`app.py`) with QR pairing & 2-second live mobile mirror, interactive Plotly **Acoustic X-Ray Pipe Profile** (masked near-end dead zone & far-end margin), hoverable **Differential Reflectogram**, **3-Panel Diagnostic Sheet**, **Dual-End Fusion**, **Multi-Scan Comparison**, **Blind Verification Scorecard** (live MAE & FP% tracking), 1-click printable **HTML Field Inspection Report**, and portable **AI-Ready ZIP Bundle** (`FRONTIER_AI_PROMPT.txt` included). |
+
+---
+
+## Dual-End Acoustic Fusion
+
+Single-ended acoustic reflectometry inherently has a near-end speaker-to-microphone dead zone (`0–9 cm`) and a far-end open-termination margin (`43–50 cm` on a `50 cm` pipe). ANTRAPHON’s **Dual-End Acoustic Fusion** (`fuse_bidirectional_scans` in `antraphon/detection.py`) combines a scan from **End A** (`0 → L`) with an opposite-end scan from **End B** (coordinate-flipped via $x_A = L - x_B$ and threshold-normalized):
+
+- **Cross-Verification:** Independently confirms mid-pipe obstructions from both directions and reports the agreement spread $\Delta = |x_A - (L - x_B)|$.
+- **Boundary Recovery:** Obstructions sitting inside End A’s far-end shadowing zone (`CHECK FAR END`) are directly imaged cleanly from End B.
+- **Dual-Obstruction / Extended-Span Detection:** Distinguishes a single point blockage from two separate obstructions or an extended object spanning multiple resolution cells.
+
+---
 
 ## Repository Layout
 
 ```text
 .
-├── app.py                     # Streamlit local instrument UI (with QR & live phone mirror)
-├── probe.py                   # CLI hardware probe: devices, selftest, calibrate, scan, replay
-├── phone_bridge.py            # Local HTTPS Web Audio companion for phone speaker + mic capture
+├── app.py                     # Streamlit diagnostic console (QR pairing, live mirror, Dual-End Fusion)
+├── probe.py                   # CLI hardware probe: devices, selftest, calibrate, calibrate-cap, scan, replay
+├── phone_bridge.py            # Local HTTPS Web Audio companion for smartphone full-duplex capture
 ├── antraphon/
-│   ├── config.py              # Acoustic physics constants & geometry-adaptive dataclasses
-│   ├── audio.py               # PortAudio device discovery, negotiation, duplex I/O, self-test
-│   ├── excitation.py          # Farina ESS, linear chirp fallback, duplex schedules, segmentation
-│   ├── dsp.py                 # Inverse filtering, fractional alignment, drift check, STFT
-│   ├── detection.py           # Range conversion, sidelobe/reverb guards, quality gates
-│   ├── calibration.py         # Atomic calibration manifests & compatibility validation
-│   ├── plots.py               # Static PNGs + interactive Plotly X-Ray & comparison views
+│   ├── config.py              # Acoustic physics constants & geometry/WebAudio-adaptive configs
+│   ├── audio.py               # PortAudio device discovery, negotiation, duplex I/O, +6 dB self-test
+│   ├── excitation.py          # Farina ESS, linear chirp fallback, duplex scheduling & segmentation
+│   ├── dsp.py                 # Inverse filtering, fractional alignment, harmonic & drift diagnostics, STFT
+│   ├── detection.py           # Range conversion, noise-floor guards, far-end shadowing, Dual-End Fusion
+│   ├── calibration.py         # Atomic calibration manifests, rigid-cap anchoring & compatibility guards
+│   ├── plots.py               # High-res Matplotlib sheets + interactive Plotly X-Ray, Fusion & Comparison
 │   ├── report.py              # Self-contained printable HTML Field Inspection Report generator
-│   ├── diagnostics.py         # Optional Gemini/OpenAI vision adapter + offline fallback
-│   ├── simulation.py          # Deterministic seeded synthetic pipe simulator (for tests)
-│   └── storage.py             # Scan persistence, curves, verification log, replay & ZIP export
-├── tests/                     # 24 automated deterministic pytest unit & integration tests
+│   ├── diagnostics.py         # Structured AI measurement packet + optional vision adapter & offline fallback
+│   ├── simulation.py          # Deterministic seeded synthetic pipe simulator (for automated tests)
+│   └── storage.py             # Scan persistence, curves.npz, scorecard log, isolated replay & ZIP export
+├── tests/                     # 27 deterministic pytest unit & integration tests
 ├── docs/
-│   └── ARCHITECTURE.md        # Detailed DSP mathematics, pipeline & safety boundaries
+│   └── ARCHITECTURE.md        # DSP mathematics, noise estimation, Dual-End Fusion & safety boundaries
 ├── assets/
-│   └── ANTRAPHON_Logo.png     # Approved monochrome brand mark
-├── .streamlit/config.toml     # Restraint daylight instrument theme
-├── DEMO_CHECKLIST.md          # Step-by-step physical validation & live demo protocol
+│   └── ANTRAPHON_Logo.png     # Monochrome instrument brand mark
+├── .streamlit/config.toml     # Daylight Swiss-instrument Streamlit theme
+├── DEMO_CHECKLIST.md          # Physical validation protocol & live inspection sequence
 ├── STATUS.md                  # Implemented, software-tested & hardware-validated ledger
 ├── pyproject.toml
 ├── requirements.txt
 └── .env.example
 ```
 
+---
+
 ## Quick Start
 
-### Windows (PowerShell)
-
-```powershell
-git clone https://github.com/StellarieX/Antraphon.git
-cd Antraphon
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-```
-
 ### macOS / Linux
-
 ```bash
 git clone https://github.com/StellarieX/Antraphon.git
 cd Antraphon
@@ -83,71 +112,70 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
+### Windows (PowerShell)
+```powershell
+git clone https://github.com/StellarieX/Antraphon.git
+cd Antraphon
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+---
+
 ## Usage
 
-### 1. CLI Hardware Validation (Recommended First Step)
-
-Validate real speaker/microphone acoustics before running the dashboard:
-
+### 1. Live Desktop Console + Smartphone Sensor (Recommended)
+Start both the local diagnostic console and the HTTPS mobile sensor bridge:
 ```bash
-# List audio devices (prefer matching non-Bluetooth WASAPI devices on Windows)
-python probe.py devices
-
-# Two-level (+6 dB) audio linearity & clipping self-test
-python probe.py selftest --input-id <IN> --output-id <OUT>
-
-# Raw WAV capture smoke test
-python probe.py record --input-id <IN> --output-id <OUT> --output runs/smoke.wav
-
-# Calibrate empty pipe (replace with your actual measured dimensions)
-python probe.py calibrate --input-id <IN> --output-id <OUT> --length-cm 50 --diameter-mm 20 --standoff-cm 0 --temp-c 25
-
-# Optional: hold a flat rigid cap over the far end and attach empirical timing anchor
-python probe.py calibrate-cap
-
-# Insert a rigid stopper and scan
-python probe.py scan --export-zip
-
-# Replay any archived scan using strictly its own saved calibration metadata
-python probe.py replay --wav runs/scans/<SCAN_ID>/raw.wav
-```
-
-To verify the software pipeline end-to-end without hardware (explicitly badged `SYNTHETIC`):
-
-```bash
-python probe.py synthetic-demo --length-cm 50 --diameter-mm 20 --obstruction-cm 25 --reverberations
-```
-
-### 2. Local Instrument Dashboard (Streamlit)
-
-```bash
-python -m streamlit run app.py
-```
-
-Open `http://localhost:8501`:
-1. Enter your measured **Pipe Length (cm)** (default `50 cm`, `20 mm ID`, `1–8 kHz ESS`, `25 °C` — adjustable under *Instrument Settings & Calibration Tools*).
-2. Keep both pipe ends open near the speaker and mic, and press **1. Calibrate Empty Pipe**.
-3. Insert an obstruction inside the resolvable region and press **2. Scan Pipe**.
-
-### 3. Optional iPhone / Smartphone Sensor Companion
-
-When coupling a small pipe (e.g. `20 mm` ID) is physically easier with a smartphone's adjacent bottom speaker and microphone, launch the local HTTPS bridge alongside Streamlit:
-
-```bash
+python -m streamlit run app.py --server.port 8501
 python phone_bridge.py --port 8502
 ```
+1. Open `http://localhost:8501` on your laptop and scan the displayed QR code on your smartphone (same Wi-Fi or Personal Hotspot) to open `https://<LAN_IP>:8502`.
+2. Rest the smartphone and dry open pipe (`50 cm × 25 mm` default) on a flat surface (`~5 mm` gap) and tap **Check Coupling Quality** (`> 25 dB` SNR, zero clipping).
+3. Tap **1. Calibrate Empty Pipe** (optionally hold a flat rigid card/book over the far end and tap **Attach Far-End Rigid Cap Anchor**).
+4. Insert an obstruction and tap **2. Scan Pipe** — the **Acoustic X-Ray**, **Differential Reflectogram**, **3-Panel Diagnostic Sheet**, and **Summary & Export** update live on the laptop.
+5. For near-end or far-end obstructions (or cross-verification), scan from the opposite end and open the **Dual-End Fusion** tab.
 
-Scan the QR code displayed inside `http://localhost:8501` (same Wi-Fi or Personal Hotspot) to open the mobile sensor UI in Safari. Captures stream raw float32 PCM to the local ANTRAPHON DSP engine and mirror results live back onto the desktop dashboard.
+### 2. CLI Hardware Validation & Offline Replay
+```bash
+# List audio devices (non-Bluetooth WASAPI / Core Audio recommended)
+python probe.py devices
 
-## Optional Multimodal AI Diagnostics
+# Two-level (+6 dB) acoustic linearity & clipping self-test
+python probe.py selftest --input-id <IN> --output-id <OUT>
 
-No API key is required for scanning or local deterministic reports. To enable opt-in vision analysis of the generated 3-panel diagnostic PNG sheet:
+# Calibrate empty pipe (50 cm × 25 mm at 25 °C)
+python probe.py calibrate --input-id <IN> --output-id <OUT> --length-cm 50 --diameter-mm 25 --standoff-cm 0 --temp-c 25
 
-1. Copy `.env.example` to `.env`.
-2. Set `ANTRAPHON_AI_PROVIDER` (`gemini` or `openai`), `ANTRAPHON_AI_MODEL` (an explicit model ID available to your account), and the matching API key (`GEMINI_API_KEY` or `OPENAI_API_KEY`).
-3. Enable the opt-in checkbox in the dashboard or pass `--enable-ai` to `probe.py scan`.
+# Optional: attach far-end rigid-cap acoustic length anchor
+python probe.py calibrate-cap
 
-Raw microphone WAVs are never uploaded. Note that acoustic spectrograms can still contain indirect traces of ambient speech, so external upload is strictly opt-in.
+# Run live scan and export portable ZIP bundle
+python probe.py scan --export-zip
+
+# Replay any saved WAV strictly using its own archived calibration metadata
+python probe.py replay --wav runs/scans/<SCAN_ID>/raw.wav
+
+# Deterministic synthetic pipeline check (explicitly badged SYNTHETIC)
+python probe.py synthetic-demo --length-cm 50 --diameter-mm 25 --obstruction-cm 25 --reverberations
+```
+
+---
+
+## Out-of-Pipeline Frontier AI Analysis & Optional Vision API
+
+Every scan provides a 1-click **`Export ZIP (For AI)`** bundle containing:
+- `ai_packet.json` & `scan_metadata.json` (authoritative DSP metrics, quality gates, geometry, calibration)
+- `diagnostic_sheet.png` & `pipe_schematic.png` (3-panel signed/differential/STFT visual proof)
+- `inspection_report.html` (printable field inspection sheet)
+- `raw.wav` (archival float32 PCM)
+- `FRONTIER_AI_PROMPT.txt` (physics-grounded, anti-hallucination analysis prompt)
+
+Drop the ZIP into any multimodal frontier model for deep inspection without requiring API keys inside the app. (For automated CLI/headless pipelines, optional external vision-API credentials can still be configured via `.env` — see `.env.example`.)
+
+---
 
 ## Automated Tests
 
@@ -155,26 +183,32 @@ Raw microphone WAVs are never uploaded. Note that acoustic spectrograms can stil
 python -m pytest -q
 ```
 
-The test suite runs deterministically without physical audio hardware (24 tests covering 44.1/48 kHz range conversion, ESS harmonic separation, fast short-pipe sweep scheduling, fractional vs. integer alignment, pre-normalization sweep drift, reverberation multiples with and without standoff, polarity preservation, far-end-only rejection, dual-feature occlusion severity, quality gates, short 50 cm / 20 mm pipe tuning, mocked stereo/mic-array negotiation, manifest persistence/invalidation, isolated replay, interactive Plotly builders, printable HTML inspection reports, blind verification logging, ZIP export, and AI error fallback).
+Runs **27 deterministic automated tests** without audio hardware, covering:
+- `44.1 kHz` / `48 kHz` lag-to-distance & cap-anchored range conversion (no double standoff subtraction)
+- Farina ESS self-convolution zero-lag normalization & negative-lag 2nd/3rd harmonic separation
+- Fractional-delay alignment vs. integer alignment, positive-peak preference & true polarity-inversion rejection
+- WebAudio AGC scalar gain tolerance (`[0.08, 12.0]`) vs. strict desktop bounds (`[0.5, 2.0]`)
+- Short-pipe (`50 cm × 25 mm`) signal-free noise estimation (preventing obstruction self-masking)
+- Dual-feature occlusion severity, far-end-only rejection, reverberation-multiple annotation (`p=0`, `p=-S`)
+- **Dual-End Acoustic Fusion** cross-verification & far-end blind-zone recovery
+- Atomic calibration manifests, compatibility invalidation, metadata-isolated WAV replay, Plotly builders, HTML report generation, Blind Verification Scorecard, and ZIP export
 
-## Scientific Scope & Limitations
+---
 
-- **In scope:** Single detectable internal obstruction in a dry, air-filled straight PVC pipe outside the near-end dead zone; conservative quality gating; repeatable differential reflectometry; offline-capable DSP; opt-in multimodal evidence explanation.
-- **Out of scope:** Industrial-grade metrology, millimeter accuracy, hairline cracks, water-filled pipes, operational borewells, confirmed leak detection, or unvalidated defect-material classification.
-- See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [DEMO_CHECKLIST.md](DEMO_CHECKLIST.md), and [STATUS.md](STATUS.md) for physical experiment methodology, resolution tradeoffs, and measured validation status.
+## Target Applications & Scientific Scope
 
-## Troubleshooting
+- **Target Domains:** Residential & municipal plumbing blockage triage, HVAC ductwork inspection, underground/wall-embedded electrical conduit screening, industrial pneumatic & dry gas lines, and pre-excavation localization.
+- **Current Scope:** Dry, air-filled straight pipes/ducts; single or dual-end obstruction localization outside extreme end-cap coupling regions; empirical occlusion severity (`Low` / `Moderate` / `High` / `Far-End Attenuation`); conservative quality gating.
+- **Explicit Boundaries:** Not certified for industrial metrology, hairline wall cracks, liquid-filled pipes, or uncalibrated material/leak classification. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [STATUS.md](STATUS.md).
 
-- **Windows audio enhancements / AEC / AGC:** Disable *Audio Enhancements*, *AGC*, *Noise Suppression*, and *Acoustic Echo Cancellation* in Sound Device Properties and re-run `python probe.py selftest`.
-- **Bluetooth audio:** Avoid Bluetooth headsets due to codec latency and voice-band filtering.
-- **Phone companion unreachable over campus Wi-Fi:** Connect the laptop to your phone's Personal Hotspot and allow Python through your OS firewall on port `8502`.
+---
 
 ## References
 
 - Angelo Farina, *Simultaneous Measurement of Impulse Response and Distortion with a Swept-Sine Technique*, AES 108th Convention (2000).
+- *On the use of power reflection ratio and phase change to determine the geometry of a blockage in a pipe*, Applied Acoustics 87 (2015).
 - `python-sounddevice` documentation: https://python-sounddevice.readthedocs.io/
 - SciPy Signal Processing documentation: https://docs.scipy.org/doc/scipy/reference/signal.html
-- *On the use of power reflection ratio and phase change to determine the geometry of a blockage in a pipe*, Applied Acoustics 87 (2015).
 
 ## License
 

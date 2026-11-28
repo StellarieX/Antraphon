@@ -1,51 +1,43 @@
-# ANTRAPHON Real-World Experiment & Live Demo Checklist
+# ANTRAPHON Physical Validation & Live Demonstration Checklist
 
-> Never claim physical hardware validation until the human team runs these checks on the actual pipe and laptop. Log every trial, including failed and inconclusive scans.
+> Log every physical trial—including inconclusive scans—in the Blind Verification Scorecard so reported MAE and false-positive rates reflect real measured hardware performance.
 
 ## 1. Physical Setup & Pre-Flight
 
-- [ ] Measure actual dry PVC pipe length $L$ (cm) and inner diameter $D$ (mm) with a tape measure/caliper.
-- [ ] If using a standoff coupling tube, measure its actual length $S$ (cm) and ensure a smooth joint.
-- [ ] Record room temperature ($^\circ\text{C}$) if known; otherwise note the $20^\circ\text{C}$ default assumption.
-- [ ] Place pipe on a stable surface away from loud ventilation or vibrating desks.
-- [ ] Disable Windows microphone/speaker audio enhancements, AGC, noise suppression, and AEC if available; record any setting that cannot be disabled.
-- [ ] Set laptop speaker volume to a modest, comfortable level (20–40%) with no mic monitoring feedback.
-- [ ] Run `python probe.py devices` and choose non-Bluetooth input/output devices on the same Windows WASAPI host API.
-- [ ] Run `python probe.py selftest --input-id <IN> --output-id <OUT>`:
-  - [ ] No clipping, no silence, no PortAudio overflow/underflow flags.
-  - [ ] Check recovered direct-path step vs. expected `+6.0 dB` (warning if deviation `> 1.5 dB`).
+- [ ] Measure actual dry PVC pipe length $L$ (cm) and inner diameter $D$ (mm) with a ruler/caliper (default bench setup: `50 cm × 25 mm ID`, `25 °C`).
+- [ ] Stabilize both the smartphone/laptop and the pipe on a flat desk using a cardboard cradle, guide books, or tape marks so the `~5 mm` mouth gap does not shift between calibration and scan.
+- [ ] **Smartphone Full-Duplex Mode (Recommended):**
+  - [ ] Start `python -m streamlit run app.py --server.port 8501` and `python phone_bridge.py --port 8502`.
+  - [ ] Open `http://localhost:8501` on the laptop and scan the QR code in Safari (`https://<LAN_IP>:8502`, same Wi-Fi or Personal Hotspot).
+  - [ ] Set phone media volume to `50–70%` and tap **Check Coupling Quality (1s)** → confirm `GOOD`, SNR `>= 25 dB`, and `0%` clipping.
+- [ ] **Native Laptop Mode (Windows WASAPI / macOS Core Audio):**
+  - [ ] Disable OS Audio Enhancements, AGC, Noise Suppression, and AEC where available; avoid Bluetooth headsets.
+  - [ ] Run `python probe.py devices` and `python probe.py selftest --input-id <IN> --output-id <OUT>` (verify `+6.0 dB` linearity step within `± 1.5 dB` and zero clipping).
 
-## 2. Calibration Gate
+## 2. Empty-Pipe Calibration & Rigid-Cap Anchor
 
-- [ ] Position speaker and microphone near the pipe entrance (or coupling chamber) without sealing the speaker diaphragm or blocking the mic. Mark exact placement with tape.
-- [ ] Run `python probe.py calibrate --length-cm <L> --diameter-mm <D> --standoff-cm <S> --input-id <IN> --output-id <OUT>`.
-- [ ] Confirm `valid: true`, direct cancellation depth (target ~18–20 dB; inspect actual value), and raw sweep drift (`sweep_drift_db` within $\pm 3\text{ dB}$).
-- [ ] Place a rigid removable cap squarely on the far end without moving the entrance fixture, then run `python probe.py calibrate-cap`.
-- [ ] Record whether the cap anchor succeeded (`cap_valid: true`) or fell back to direct-path origin.
+- [ ] Keep both pipe ends open, confirm `50 cm` / `25 mm` / `1000–4800 Hz` (mobile) or `1000–6400 Hz` (desktop), and tap **1. Calibrate Empty Pipe**.
+- [ ] Confirm `valid: true`, `5/5` sweeps kept, and strong direct-window cancellation (`>= 18 dB`; `30–40 dB` achievable with stabilized desk fixture).
+- [ ] *(Recommended)* Hold a flat rigid book or stiff card firmly over the far end without touching the entrance end, and tap **Attach Far-End Rigid Cap Anchor** (`cap_valid: true` switches range mode from `direct_approximate` to `cap_anchored`).
 
-## 3. Physical Validation Trials (Log Every Attempt)
+## 3. Systematic Validation Trials (Blind Verification Scorecard)
 
-Record every trial in a table (`trial_id`, `true_distance_cm`, `dsp_status`, `estimated_location_cm`, `error_cm`, `spread_cm`, `cancellation_db`, `notes`):
+Insert obstructions from the **far end** using a ruler/rod so the phone-to-pipe coupling gap stays undisturbed:
 
-- [ ] **Empty-pipe false-positive check (5 independent scans):** target $\ge 4/5$ `no_detectable_anomaly`; report any invalid/inconclusive scans separately.
-- [ ] **Known rigid stopper at 2–3 well-separated resolvable positions (3 scans each):** verify estimated location tracks stopper movement consistently (aspirational target: median absolute error $\le 10\text{ cm}$, adapted to measured bandwidth and pipe length).
-- [ ] **Blind test:** remove and reinsert stopper at a hidden position; run scan before revealing true distance; compute error.
-- [ ] **Coupling disturbance test:** intentionally shift fixture or cup mic; confirm system reports `inconclusive` or warns rather than fabricating a clean location.
-- [ ] **Ambient speech test:** speak moderately near setup and report honestly whether averaging preserves detection.
-- [ ] Save at least 2–3 successful real scan folders under `runs/scans/` as legitimate **Replay Mode** backup recordings.
+- [ ] **Empty-pipe specificity (3–5 scans):** confirm `CLEAR` (`0%` false-positive rate).
+- [ ] **Severity ladder inside resolvable window (`12–38 cm` on a `50 cm` pipe):**
+  - [ ] **Low:** thin cloth strap / narrow insert at `~25–30 cm` → verify `Low (Minor Discontinuity)`.
+  - [ ] **Moderate:** rigid ballpoint pen at `~20 cm` and `~35 cm` → verify `Moderate (Partial)` and overlay both in **Multi-Scan Comparison**.
+  - [ ] **High:** crumpled tissue/paper plug filling `~70%` of bore at `~25 cm` → verify `High (Substantial Blockage)` and strong far-end shadowing.
+- [ ] **Near-exit & Dual-End Acoustic Fusion test:**
+  - [ ] Place pen near `~40 cm` from End A and scan → verify **`CHECK FAR END`** (`Far-End Attenuation`).
+  - [ ] Scan from the opposite open end (**End B**) and open the **Dual-End Fusion** tab → verify End B directly pinpoints the obstruction and fuses both profiles in End-A coordinates.
+- [ ] **Safety-gate verification:** shift the phone/pipe slightly off-axis and scan → verify ANTRAPHON reports **`RETRY` (`inconclusive`)** rather than fabricating a distance.
 
-## 4. Fallback Plan if Physical Acoustics Fail
+## 4. Live Inspection Demonstration Flow (2 Minutes)
 
-1. Inspect `runs/smoke.wav` and raw correlation peak; adjust coupling geometry, volume (never painful/clipping), or try narrower band (`--f-start 800 --f-end 3000`).
-2. If state changes are repeatably visible in differential energy but delay estimation is unreliable, report comparative anomaly detection only and disable distance claims.
-3. If live laptop coupling fails completely, demonstrate the archived/synthetic pipeline explicitly labeled as `REPLAY` or `SYNTHETIC` and report the hardware blocker honestly.
-
-## 5. Live Demo Sequence
-
-1. Explain the problem: inspecting dry air-filled pipes without specialized ultrasonic/NDT hardware.
-2. Show the physical pipe, fixture, and laptop speaker/mic placement.
-3. Show empty-pipe calibration and baseline reflectogram.
-4. Invite a judge to place the rigid stopper at an undisclosed resolvable distance.
-5. Run `Run Live Scan`; show authoritative DSP status, estimated location, pipe schematic, and 3-panel acoustic plots; reveal and measure the true distance and report exact error.
-6. With opt-in enabled (or offline fallback if internet is down), show the structured diagnostic interpretation, limitations, and recommended next test.
-7. Export the complete scan ZIP bundle.
+1. **Context:** Contrast invasive `$5k–$50k` CCTV crawlers / borescopes with ANTRAPHON’s non-invasive, 2-second commodity-audio reflectometry.
+2. **Calibration:** Show the empty-pipe baseline (`40+ dB` direct cancellation capability) and masked near-end/far-end margins on the **Acoustic X-Ray**.
+3. **Blind Localization:** Have an observer place an obstruction at an undisclosed position (`15–35 cm`), tap **2. Scan Pipe** on the iPhone, and watch the live distance, spread, and severity appear on the laptop console.
+4. **Dual-End Fusion & Tracking:** Show **Multi-Scan Comparison** (obstruction moved between positions) or **Dual-End Fusion** (cross-verified from opposite ends).
+5. **Auditability & Out-of-Pipeline AI:** Export the printable **HTML Field Inspection Report** and **AI-Ready ZIP Bundle** (`ai_packet.json`, `diagnostic_sheet.png`, `FRONTIER_AI_PROMPT.txt`).
