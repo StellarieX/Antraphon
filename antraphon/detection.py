@@ -1,0 +1,631 @@
+"""Range conversion, candidate peak detection, reverberation annotation, and quality gates."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass, field
+from typing import Any, Literal
+
+import numpy as np
+from scipy import signal
+
+from antraphon.config import DetectionConfig, ExcitationConfig, PipeGeometry
+from antraphon.dsp import (
+    AggregatedResponse,
+    SpectralReflectogram,
+    compute_differential,
+    compute_envelope,
+    compute_stft_reflectogram,
+)
+
+DSPStatus = Literal["anomaly_detected", "no_detectable_anomaly", "inconclusive"]
+
+
+@dataclass
+class CandidatePeak:
+    """Detected differential reflectogram peak with region, polarity, and reverberation metadata."""
+
+    sample_index: int
+    time_s: float
+    distance_cm: float
+    envelope_amplitude: float
+    signed_amplitude: float
+    prominence: float
+    snr_sigma: float
+    region: Literal["near_end_excluded", "internal", "far_end_region", "beyond_pipe"]
+    label: str  # "primary_internal_candidate" | "secondary_internal_candidate" | "possible_reverberation_multiple" | "far_end_change" | "near_end_excluded"
+    sweep_agreement_fraction: float | None = None
+    sweep_spread_cm: float | None = None
+    reverberation_note: str | None = None
+    cap_normalized_amplitude_index: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ScanAnalysisResult:
+    """Complete deterministic DSP scan output."""
+
+    scan_id: str
+    mode: Literal["live", "replay", "synthetic"]
+    dsp_status: DSPStatus
+    estimated_location_cm: float | None
+    nominal_resolution_cm: float
+    sample_spacing_cm: float
+    repeatability_spread_cm: float | None
+    calibration_valid: bool
+    cap_reference_valid: bool
+    range_origin_mode: Literal["cap_anchored", "direct_approximate"]
+    near_end_exclusion_cm: float
+    far_end_start_cm: float
+    detection_threshold: float
+    noise_sigma: float
+    time_s: np.ndarray
+    distance_cm: np.ndarray
+    h_base: np.ndarray
+    h_scan: np.ndarray
+    h_delta: np.ndarray
+    h_delta_envelope: np.ndarray
+    spectral_map: SpectralReflectogram
+    candidate_peaks: list[CandidatePeak] = field(default_factory=list)
+    quality_metrics: dict[str, Any] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+    validated_fault_classes: list[str] = field(default_factory=list)
+
+    def to_summary_dict(
+        self, geometry: PipeGeometry, excitation: ExcitationConfig
+    ) -> dict[str, Any]:
+        """Return compact JSON-serializable measurement packet (no raw arrays, no ground truth)."""
+        return {
+            "scan_id": self.scan_id,
+            "mode": self.mode,
+            "pipe": {
+                "length_cm": round(geometry.length_cm, 3),
+                "inner_diameter_mm": round(geometry.inner_diameter_mm, 3),
+            },
+            "sample_rate_hz": excitation.sample_rate_hz,
+            "chirp_band_hz": [excitation.f_start_hz, excitation.f_end_hz],
+            "temperature_c": geometry.temperature_c,
+            "calibration_valid": self.calibration_valid,
+            "cap_reference_valid": self.cap_reference_valid,
+            "standoff_cm": round(geometry.standoff_cm, 3),
+            "effective_bandwidth_hz": excitation.effective_bandwidth_hz,
+            "dsp_status": self.dsp_status,
+            "estimated_location_cm": (
+                round(self.estimated_location_cm, 2)
+                if self.estimated_location_cm is not None
+                else None
+            ),
+            "nominal_resolution_cm": round(self.nominal_resolution_cm, 2),
+            "repeatability_spread_cm": (
+                round(self.repeatability_spread_cm, 2)
+                if self.repeatability_spread_cm is not None
+                else None
+            ),
+            "quality_metrics": self.quality_metrics,
+            "candidate_peaks": [c.to_dict() for c in self.candidate_peaks],
+            "warnings": self.warnings,
+            "validated_fault_classes": list(self.validated_fault_classes),
+        }
+
+
+def time_to_range_m(
+    time_s: np.ndarray | float,
+    geometry: PipeGeometry,
+    t_cap_s: float | None = None,
+    t_direct_s: float = 0.0,
+) -> np.ndarray:
+    """Convert aligned echo time to distance in meters from test-pipe entrance (x = 0).
+
+    Cap-anchored branch (preferred when valid far-end cap exists):
+        t_pipe_zero = t_cap_s - 2 * L / c
+        range_m = c * (t - t_pipe_zero) / 2  == L + c * (t - t_cap_s) / 2
+        (Never subtract standoff S again in this branch.)
+
+    Direct-approximate branch (fallback without valid cap):
+        range_m = c * (t - t_direct_s) / 2 - S
+    """
+    c = geometry.sound_speed_m_s
+    t = np.asarray(time_s, dtype=np.float64)
+    if t_cap_s is not None:
+        t_pipe_zero = float(t_cap_s) - (2.0 * geometry.length_m / c)
+        return c * (t - t_pipe_zero) / 2.0
+    return (c * (t - float(t_direct_s)) / 2.0) - geometry.standoff_m
+
+
+def annotate_reverberation_multiples(
+    internal_candidates: list[CandidatePeak],
+    primary_distance_cm: float,
+    geometry: PipeGeometry,
+    tolerance_cm: float,
+) -> None:
+    """Annotate secondary internal peaks consistent with k=2,3 round-trip multiples.
+
+    Tests plausible entrance reflection planes in test-pipe coordinates:
+      - p = 0 (test-pipe entrance): x_k = k * x1
+      - p = -S (upstream standoff mouth, when S > 0): x_k = -S + k * (x1 + S)
+        e.g. for k = 2: x_2 = 2 * x1 + S.
+
+    Preserves all measured candidate data; never deletes peaks or confirms a second fault.
+    """
+    planes_cm: list[tuple[str, float]] = [("test_pipe_entrance", 0.0)]
+    if geometry.standoff_cm > 1e-3:
+        planes_cm.append(("standoff_mouth", -geometry.standoff_cm))
+
+    x1 = float(primary_distance_cm)
+    for cand in internal_candidates:
+        if abs(cand.distance_cm - x1) < 1e-6:
+            continue
+        matches: list[str] = []
+        for plane_name, p_cm in planes_cm:
+            for k in (2, 3):
+                predicted_cm = p_cm + k * (x1 - p_cm)
+                if predicted_cm <= 0.0 or predicted_cm > geometry.length_cm + 15.0:
+                    continue
+                if abs(cand.distance_cm - predicted_cm) <= tolerance_cm:
+                    matches.append(
+                        f"k={k} via {plane_name} (p={p_cm:.1f} cm, predicted {predicted_cm:.1f} cm)"
+                    )
+        if matches:
+            cand.label = "possible_reverberation_multiple"
+            cand.reverberation_note = (
+                "Tentative multiple match: " + "; ".join(matches) + "."
+            )
+
+
+def _signed_value_near_peak(
+    h_delta: np.ndarray, peak_idx: int, half_width_samples: int
+) -> float:
+    lo = max(0, peak_idx - half_width_samples)
+    hi = min(len(h_delta), peak_idx + half_width_samples + 1)
+    seg = h_delta[lo:hi]
+    local_i = int(np.argmax(np.abs(seg)))
+    return float(seg[local_i])
+
+
+def _evaluate_sweep_repeatability(
+    cand_distance_cm: float,
+    distance_cm: np.ndarray,
+    scan_agg: AggregatedResponse,
+    h_base: np.ndarray,
+    det_cfg: DetectionConfig,
+    search_half_width_cm: float,
+    per_sweep_threshold: float,
+) -> tuple[float, float | None]:
+    """Measure per-sweep presence and peak-distance spread for a candidate."""
+    kept = [a for a in scan_agg.aligned_sweeps if a.valid]
+    if not kept:
+        return 0.0, None
+    mask = np.abs(distance_cm - cand_distance_cm) <= search_half_width_cm
+    if not np.any(mask):
+        return 0.0, None
+    region_idx = np.flatnonzero(mask)
+
+    detected_positions: list[float] = []
+    for sw in kept:
+        delta_i = sw.ir_scaled - h_base
+        env_i = compute_envelope(delta_i, use_hilbert=det_cfg.use_hilbert_envelope)
+        sub = env_i[region_idx]
+        best_local = int(np.argmax(sub))
+        if float(sub[best_local]) >= per_sweep_threshold:
+            detected_positions.append(float(distance_cm[region_idx[best_local]]))
+
+    agreement = len(detected_positions) / len(kept)
+    if len(detected_positions) >= 2:
+        spread_cm = float(max(detected_positions) - min(detected_positions))
+    elif len(detected_positions) == 1:
+        spread_cm = 0.0
+    else:
+        spread_cm = None
+    return agreement, spread_cm
+
+
+def analyze_scan(
+    scan_id: str,
+    mode: Literal["live", "replay", "synthetic"],
+    scan_agg: AggregatedResponse,
+    h_base: np.ndarray,
+    baseline_mad: np.ndarray,
+    geometry: PipeGeometry,
+    excitation: ExcitationConfig,
+    det_cfg: DetectionConfig,
+    calibration_valid: bool = True,
+    t_cap_s: float | None = None,
+    cap_reference_valid: bool = False,
+    cap_peak_amplitude: float | None = None,
+    raw_clipping_fraction: float = 0.0,
+    raw_is_silent: bool = False,
+    stream_flags: list[str] | None = None,
+    extra_warnings: list[str] | None = None,
+) -> ScanAnalysisResult:
+    """Run full differential reflectometry, quality gates, peak detection, and STFT mapping."""
+    c = geometry.sound_speed_m_s
+    fs = excitation.sample_rate_hz
+    time_s = scan_agg.time_s
+    sample_spacing_cm = (c / (2.0 * fs)) * 100.0
+    nominal_resolution_cm = (c / (2.0 * excitation.effective_bandwidth_hz)) * 100.0
+
+    use_cap_origin = bool(cap_reference_valid and t_cap_s is not None)
+    range_origin_mode: Literal["cap_anchored", "direct_approximate"] = (
+        "cap_anchored" if use_cap_origin else "direct_approximate"
+    )
+    t_anchor_cap = t_cap_s if use_cap_origin else None
+    distance_cm = time_to_range_m(time_s, geometry, t_cap_s=t_anchor_cap, t_direct_s=0.0) * 100.0
+
+    h_scan = scan_agg.h_median
+    h_delta = compute_differential(h_scan, h_base)
+    h_delta_env = compute_envelope(h_delta, use_hilbert=det_cfg.use_hilbert_envelope)
+
+    spectral_map = compute_stft_reflectogram(
+        h_delta=h_delta,
+        time_s=time_s,
+        sample_rate_hz=fs,
+        time_to_distance_cm=lambda ts: time_to_range_m(
+            ts, geometry, t_cap_s=t_anchor_cap, t_direct_s=0.0
+        )
+        * 100.0,
+        sound_speed_m_s=c,
+        nperseg_at_48k=det_cfg.stft_nperseg_48k,
+        hop=det_cfg.stft_hop,
+        nfft=det_cfg.stft_nfft,
+    )
+
+    warnings: list[str] = list(extra_warnings or [])
+    if geometry.temperature_assumed:
+        warnings.append(
+            f"Room temperature assumed to be {geometry.temperature_c:.1f} C (c={c:.1f} m/s)."
+        )
+    if not use_cap_origin:
+        warnings.append(
+            "No validated far-end rigid-cap anchor; range origin uses approximate direct-path "
+            "alignment minus standoff length (higher absolute distance uncertainty)."
+        )
+    if scan_agg.drift.warning:
+        warnings.append(scan_agg.drift.warning)
+    if stream_flags:
+        warnings.append(f"Audio stream status flags: {', '.join(stream_flags)}.")
+
+    # Compute direct peak & SNR from aligned scan vs pre-direct quiet noise
+    direct_mask = np.abs(time_s) <= 0.0025
+    direct_peak = float(np.max(np.abs(h_scan[direct_mask]))) if np.any(direct_mask) else 0.0
+    quiet_mask = time_s < -0.0015
+    if np.any(quiet_mask):
+        quiet_vals = h_scan[quiet_mask]
+        quiet_noise = 1.4826 * float(np.median(np.abs(quiet_vals - np.median(quiet_vals))))
+    else:
+        quiet_noise = 1e-6
+    direct_snr_db = 20.0 * math.log10(max(direct_peak, 1e-12) / max(quiet_noise, 1e-12))
+
+    # Derive near-end exclusion zone from config + nominal resolution
+    near_end_excl_cm = max(det_cfg.near_end_exclusion_cm, 1.5 * nominal_resolution_cm)
+    far_end_start_cm = geometry.length_cm - max(det_cfg.far_end_margin_cm, 1.5 * nominal_resolution_cm)
+
+    # Estimate robust noise sigma on internal pipe region from baseline MAD and scan delta MAD
+    internal_mask = (distance_cm >= near_end_excl_cm) & (distance_cm <= far_end_start_cm)
+    if np.any(internal_mask):
+        base_sigma = float(np.median(baseline_mad[internal_mask]))
+        delta_vals = h_delta[internal_mask]
+        delta_sigma = 1.4826 * float(np.median(np.abs(delta_vals - np.median(delta_vals))))
+        noise_sigma = max(base_sigma, delta_sigma, quiet_noise, 1e-6)
+    else:
+        noise_sigma = max(quiet_noise, 1e-6)
+
+    detection_threshold = max(
+        det_cfg.threshold_noise_sigma * noise_sigma,
+        det_cfg.min_peak_relative_to_direct * max(direct_peak, 1e-6),
+    )
+
+    quality_metrics: dict[str, Any] = {
+        "kept_sweeps": len(scan_agg.kept_indices),
+        "total_sweeps": len(scan_agg.aligned_sweeps),
+        "rejected_sweeps": len(scan_agg.rejected_indices),
+        "direct_peak": round(direct_peak, 6),
+        "direct_snr_db": round(direct_snr_db, 2),
+        "direct_cancellation_db": round(scan_agg.median_cancellation_db, 2),
+        "median_gain_alpha": round(scan_agg.median_gain_alpha, 4),
+        "max_alignment_shift_ms": round(scan_agg.max_shift_ms, 3),
+        "raw_clipping_fraction": round(raw_clipping_fraction, 6),
+        "noise_sigma": round(noise_sigma, 6),
+        "detection_threshold": round(detection_threshold, 6),
+        "sweep_drift_db": (
+            round(scan_agg.drift.drift_db, 2) if scan_agg.drift.drift_db is not None else None
+        ),
+        "range_origin_mode": range_origin_mode,
+        "stft_window_footprint_cm": round(spectral_map.window_footprint_cm, 2),
+        "stft_unpadded_df_hz": round(spectral_map.unpadded_df_hz, 1),
+    }
+
+    # Hard quality gates -> inconclusive
+    inconclusive_reasons: list[str] = []
+    if not calibration_valid:
+        inconclusive_reasons.append("Active calibration is invalid or mismatched; recalibrate first.")
+    if raw_is_silent or direct_peak < det_cfg.min_direct_peak_amplitude:
+        inconclusive_reasons.append("Captured signal is silent or direct coupling is too weak.")
+    if raw_clipping_fraction > det_cfg.max_clipping_fraction:
+        inconclusive_reasons.append(
+            f"Raw audio clipping ({raw_clipping_fraction * 100:.2f}%) exceeded limit."
+        )
+    if len(scan_agg.kept_indices) < min(det_cfg.min_valid_sweeps, max(1, len(scan_agg.aligned_sweeps))):
+        inconclusive_reasons.append(
+            f"Insufficient valid aligned sweeps ({len(scan_agg.kept_indices)}/{len(scan_agg.aligned_sweeps)})."
+        )
+    if direct_snr_db < det_cfg.min_direct_snr_db:
+        inconclusive_reasons.append(
+            f"Direct-path SNR ({direct_snr_db:.1f} dB) below minimum ({det_cfg.min_direct_snr_db:.1f} dB)."
+        )
+    if scan_agg.kept_indices and scan_agg.median_cancellation_db < det_cfg.min_cancellation_db:
+        inconclusive_reasons.append(
+            f"Poor direct-window cancellation ({scan_agg.median_cancellation_db:.1f} dB < "
+            f"{det_cfg.min_cancellation_db:.1f} dB); fixture or coupling may have moved."
+        )
+    if far_end_start_cm <= near_end_excl_cm + 0.5 * nominal_resolution_cm:
+        inconclusive_reasons.append(
+            f"No resolvable internal pipe window between near-end exclusion ({near_end_excl_cm:.1f} cm) "
+            f"and far-end margin ({far_end_start_cm:.1f} cm)."
+        )
+
+    if inconclusive_reasons:
+        warnings.extend(inconclusive_reasons)
+        return ScanAnalysisResult(
+            scan_id=scan_id,
+            mode=mode,
+            dsp_status="inconclusive",
+            estimated_location_cm=None,
+            nominal_resolution_cm=nominal_resolution_cm,
+            sample_spacing_cm=sample_spacing_cm,
+            repeatability_spread_cm=None,
+            calibration_valid=calibration_valid,
+            cap_reference_valid=use_cap_origin,
+            range_origin_mode=range_origin_mode,
+            near_end_exclusion_cm=near_end_excl_cm,
+            far_end_start_cm=far_end_start_cm,
+            detection_threshold=detection_threshold,
+            noise_sigma=noise_sigma,
+            time_s=time_s,
+            distance_cm=distance_cm,
+            h_base=h_base,
+            h_scan=h_scan,
+            h_delta=h_delta,
+            h_delta_envelope=h_delta_env,
+            spectral_map=spectral_map,
+            candidate_peaks=[],
+            quality_metrics=quality_metrics,
+            warnings=warnings,
+            validated_fault_classes=list(det_cfg.validated_fault_classes),
+        )
+
+    # Peak detection on differential envelope across [0, L + far_end_margin]
+    min_sep_samples = max(2, int(round((0.8 * nominal_resolution_cm) / max(sample_spacing_cm, 1e-4))))
+    min_prominence = max(det_cfg.min_prominence_sigma * noise_sigma, 0.5 * detection_threshold)
+    peak_indices, props = signal.find_peaks(
+        h_delta_env,
+        height=detection_threshold,
+        prominence=min_prominence,
+        distance=min_sep_samples,
+    )
+
+    # Suppress band-limited ringing sidelobes flanking much taller main reflections
+    sidelobe_radius_cm = 3.0 * nominal_resolution_cm
+    raw_peaks: list[tuple[int, float, float, float]] = []
+    for k, idx in enumerate(peak_indices):
+        dist_cm = float(distance_cm[idx])
+        raw_peaks.append((int(idx), dist_cm, float(h_delta_env[idx]), float(props["prominences"][k])))
+
+    filtered_peaks: list[tuple[int, float, float, float]] = []
+    for idx, dist_cm, amp, prom in raw_peaks:
+        is_sidelobe = any(
+            other_idx != idx
+            and abs(other_dist - dist_cm) <= sidelobe_radius_cm
+            and other_amp >= 2.2 * amp
+            for other_idx, other_dist, other_amp, _ in raw_peaks
+        )
+        if not is_sidelobe:
+            filtered_peaks.append((idx, dist_cm, amp, prom))
+
+    # Quarter-wavelength half-window for accurate signed amplitude readout
+    center_freq = 0.5 * (excitation.f_start_hz + excitation.f_end_hz)
+    sign_half_win = max(1, int(round(fs / (4.0 * max(center_freq, 100.0)))))
+
+    all_candidates: list[CandidatePeak] = []
+    internal_candidates: list[CandidatePeak] = []
+    far_end_candidates: list[CandidatePeak] = []
+
+    far_end_upper_cm = geometry.length_cm + max(det_cfg.far_end_margin_cm, nominal_resolution_cm)
+    search_half_cm = max(nominal_resolution_cm, 6.0)
+    per_sweep_thresh = 0.6 * detection_threshold
+
+    for idx, dist_cm, env_amp, prom in filtered_peaks:
+        if dist_cm < 0.0 or dist_cm > far_end_upper_cm:
+            continue
+        signed_amp = _signed_value_near_peak(h_delta, int(idx), sign_half_win)
+        snr_sig = env_amp / max(noise_sigma, 1e-12)
+
+        if dist_cm < near_end_excl_cm:
+            region: Literal["near_end_excluded", "internal", "far_end_region", "beyond_pipe"] = (
+                "near_end_excluded"
+            )
+            label = "near_end_excluded"
+            agree, spread = None, None
+        elif dist_cm <= far_end_start_cm:
+            region = "internal"
+            label = "secondary_internal_candidate"
+            agree, spread = _evaluate_sweep_repeatability(
+                cand_distance_cm=dist_cm,
+                distance_cm=distance_cm,
+                scan_agg=scan_agg,
+                h_base=h_base,
+                det_cfg=det_cfg,
+                search_half_width_cm=search_half_cm,
+                per_sweep_threshold=per_sweep_thresh,
+            )
+        else:
+            region = "far_end_region"
+            label = "far_end_change"
+            agree, spread = None, None
+
+        cap_idx: float | None = None
+        if use_cap_origin and cap_peak_amplitude is not None and cap_peak_amplitude > 1e-6:
+            cap_idx = env_amp / float(cap_peak_amplitude)
+
+        cand = CandidatePeak(
+            sample_index=int(idx),
+            time_s=float(time_s[idx]),
+            distance_cm=round(dist_cm, 2),
+            envelope_amplitude=round(env_amp, 6),
+            signed_amplitude=round(signed_amp, 6),
+            prominence=round(prom, 6),
+            snr_sigma=round(snr_sig, 2),
+            region=region,
+            label=label,
+            sweep_agreement_fraction=round(agree, 3) if agree is not None else None,
+            sweep_spread_cm=round(spread, 2) if spread is not None else None,
+            cap_normalized_amplitude_index=round(cap_idx, 4) if cap_idx is not None else None,
+        )
+        all_candidates.append(cand)
+        if region == "internal":
+            internal_candidates.append(cand)
+        elif region == "far_end_region":
+            far_end_candidates.append(cand)
+
+    # Filter repeatable internal candidates supported by raw scan energy
+    credible_internal: list[CandidatePeak] = []
+    for cand in sorted(internal_candidates, key=lambda c_item: c_item.distance_cm):
+        agree = cand.sweep_agreement_fraction or 0.0
+        spread = cand.sweep_spread_cm if cand.sweep_spread_cm is not None else 999.0
+        # Verify raw scan has non-trivial energy near the candidate (not pure baseline dropout)
+        win_mask = np.abs(distance_cm - cand.distance_cm) <= max(nominal_resolution_cm, 4.0)
+        raw_scan_env = float(np.max(compute_envelope(h_scan[win_mask], det_cfg.use_hilbert_envelope)))
+        if (
+            agree >= det_cfg.min_sweep_agreement_fraction
+            and spread <= det_cfg.max_repeatability_spread_cm
+            and raw_scan_env >= 0.35 * detection_threshold
+        ):
+            credible_internal.append(cand)
+
+    if credible_internal:
+        # Prefer earliest credible internal reflection rather than global maximum
+        primary = credible_internal[0]
+        primary.label = "primary_internal_candidate"
+
+        reverb_tol_cm = max(
+            det_cfg.reverberation_tolerance_factor * nominal_resolution_cm,
+            (primary.sweep_spread_cm or 0.0) + 1.5,
+        )
+        annotate_reverberation_multiples(
+            internal_candidates=internal_candidates,
+            primary_distance_cm=primary.distance_cm,
+            geometry=geometry,
+            tolerance_cm=reverb_tol_cm,
+        )
+        if far_end_candidates:
+            warnings.append(
+                "Far-end differential change observed alongside primary internal candidate "
+                "(consistent with downstream shadowing/termination change)."
+            )
+        if scan_agg.median_cancellation_db < det_cfg.target_cancellation_db:
+            warnings.append(
+                f"Direct-window cancellation ({scan_agg.median_cancellation_db:.1f} dB) is below "
+                f"the aspirational {det_cfg.target_cancellation_db:.0f} dB target; monitor stability."
+            )
+        quality_metrics["primary_peak_snr_sigma"] = primary.snr_sigma
+        quality_metrics["primary_sweep_agreement"] = primary.sweep_agreement_fraction
+        if primary.cap_normalized_amplitude_index is not None:
+            quality_metrics["cap_normalized_echo_index"] = primary.cap_normalized_amplitude_index
+
+        return ScanAnalysisResult(
+            scan_id=scan_id,
+            mode=mode,
+            dsp_status="anomaly_detected",
+            estimated_location_cm=primary.distance_cm,
+            nominal_resolution_cm=nominal_resolution_cm,
+            sample_spacing_cm=sample_spacing_cm,
+            repeatability_spread_cm=primary.sweep_spread_cm,
+            calibration_valid=calibration_valid,
+            cap_reference_valid=use_cap_origin,
+            range_origin_mode=range_origin_mode,
+            near_end_exclusion_cm=near_end_excl_cm,
+            far_end_start_cm=far_end_start_cm,
+            detection_threshold=detection_threshold,
+            noise_sigma=noise_sigma,
+            time_s=time_s,
+            distance_cm=distance_cm,
+            h_base=h_base,
+            h_scan=h_scan,
+            h_delta=h_delta,
+            h_delta_envelope=h_delta_env,
+            spectral_map=spectral_map,
+            candidate_peaks=all_candidates,
+            quality_metrics=quality_metrics,
+            warnings=warnings,
+            validated_fault_classes=list(det_cfg.validated_fault_classes),
+        )
+
+    # Non-repeatable internal candidates -> inconclusive rather than false positive
+    if internal_candidates:
+        warnings.append(
+            "Internal differential peaks were detected in the averaged response but failed "
+            "per-sweep repeatability or raw-scan support checks."
+        )
+        return ScanAnalysisResult(
+            scan_id=scan_id,
+            mode=mode,
+            dsp_status="inconclusive",
+            estimated_location_cm=None,
+            nominal_resolution_cm=nominal_resolution_cm,
+            sample_spacing_cm=sample_spacing_cm,
+            repeatability_spread_cm=None,
+            calibration_valid=calibration_valid,
+            cap_reference_valid=use_cap_origin,
+            range_origin_mode=range_origin_mode,
+            near_end_exclusion_cm=near_end_excl_cm,
+            far_end_start_cm=far_end_start_cm,
+            detection_threshold=detection_threshold,
+            noise_sigma=noise_sigma,
+            time_s=time_s,
+            distance_cm=distance_cm,
+            h_base=h_base,
+            h_scan=h_scan,
+            h_delta=h_delta,
+            h_delta_envelope=h_delta_env,
+            spectral_map=spectral_map,
+            candidate_peaks=all_candidates,
+            quality_metrics=quality_metrics,
+            warnings=warnings,
+            validated_fault_classes=list(det_cfg.validated_fault_classes),
+        )
+
+    # Far-end-only differential change: reject as internal obstruction, annotate explicitly
+    if far_end_candidates:
+        warnings.append(
+            "Far-end-only differential change observed without a credible internal reflection; "
+            "rejected as an internal obstruction (possible far-end disturbance or termination change)."
+        )
+
+    return ScanAnalysisResult(
+        scan_id=scan_id,
+        mode=mode,
+        dsp_status="no_detectable_anomaly",
+        estimated_location_cm=None,
+        nominal_resolution_cm=nominal_resolution_cm,
+        sample_spacing_cm=sample_spacing_cm,
+        repeatability_spread_cm=None,
+        calibration_valid=calibration_valid,
+        cap_reference_valid=use_cap_origin,
+        range_origin_mode=range_origin_mode,
+        near_end_exclusion_cm=near_end_excl_cm,
+        far_end_start_cm=far_end_start_cm,
+        detection_threshold=detection_threshold,
+        noise_sigma=noise_sigma,
+        time_s=time_s,
+        distance_cm=distance_cm,
+        h_base=h_base,
+        h_scan=h_scan,
+        h_delta=h_delta,
+        h_delta_envelope=h_delta_env,
+        spectral_map=spectral_map,
+        candidate_peaks=all_candidates,
+        quality_metrics=quality_metrics,
+        warnings=warnings,
+        validated_fault_classes=list(det_cfg.validated_fault_classes),
+    )

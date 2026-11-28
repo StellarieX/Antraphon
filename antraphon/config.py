@@ -1,0 +1,232 @@
+"""Shared configuration dataclasses and acoustic physics constants."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass, field
+from typing import Any, Literal
+
+SCHEMA_VERSION = "1.0.0"
+
+
+def speed_of_sound_m_s(temperature_c: float = 20.0) -> float:
+    """Return dry-air speed of sound in m/s using the linear approximation."""
+    return 331.3 + 0.606 * float(temperature_c)
+
+
+def duct_cutoff_hz(inner_diameter_mm: float, temperature_c: float = 20.0) -> float:
+    """First higher-order circular duct mode cutoff: f_c = 1.841 * c / (pi * D)."""
+    if inner_diameter_mm <= 0.0:
+        raise ValueError("inner_diameter_mm must be positive")
+    diameter_m = float(inner_diameter_mm) / 1000.0
+    return 1.841 * speed_of_sound_m_s(temperature_c) / (math.pi * diameter_m)
+
+
+@dataclass
+class PipeGeometry:
+    """Physical test pipe and fixture geometry (measured by the operator)."""
+
+    length_cm: float
+    inner_diameter_mm: float
+    standoff_cm: float = 0.0
+    temperature_c: float = 20.0
+    temperature_assumed: bool = True
+    fixture_id: str = "default"
+
+    def validate(self) -> None:
+        if self.length_cm <= 0.0:
+            raise ValueError("Pipe length_cm must be positive.")
+        if self.inner_diameter_mm <= 0.0:
+            raise ValueError("Pipe inner_diameter_mm must be positive.")
+        if self.standoff_cm < 0.0:
+            raise ValueError("Standoff length standoff_cm cannot be negative.")
+        if not (-20.0 <= self.temperature_c <= 70.0):
+            raise ValueError("temperature_c out of plausible indoor/field range [-20, 70].")
+
+    @property
+    def length_m(self) -> float:
+        return self.length_cm / 100.0
+
+    @property
+    def standoff_m(self) -> float:
+        return self.standoff_cm / 100.0
+
+    @property
+    def sound_speed_m_s(self) -> float:
+        return speed_of_sound_m_s(self.temperature_c)
+
+    @property
+    def first_mode_cutoff_hz(self) -> float:
+        return duct_cutoff_hz(self.inner_diameter_mm, self.temperature_c)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PipeGeometry:
+        return cls(
+            length_cm=float(data["length_cm"]),
+            inner_diameter_mm=float(data["inner_diameter_mm"]),
+            standoff_cm=float(data.get("standoff_cm", 0.0)),
+            temperature_c=float(data.get("temperature_c", 20.0)),
+            temperature_assumed=bool(data.get("temperature_assumed", True)),
+            fixture_id=str(data.get("fixture_id", "default")),
+        )
+
+
+@dataclass
+class ExcitationConfig:
+    """Acoustic sweep excitation parameters."""
+
+    method: Literal["ess", "linear_chirp"] = "ess"
+    sample_rate_hz: int = 48000
+    f_start_hz: float = 1000.0
+    f_end_hz: float = 6000.0
+    duration_s: float = 0.8
+    fade_ms: float = 15.0
+    pre_roll_s: float = 0.22
+    post_roll_s: float = 0.40
+    gap_s: float = 0.40
+    repetitions: int = 5
+    amplitude_dbfs: float = -12.0
+    continuous_stream: bool = True
+
+    def validate(self) -> None:
+        if self.method not in ("ess", "linear_chirp"):
+            raise ValueError(f"Unsupported excitation method: {self.method}")
+        if self.sample_rate_hz < 8000:
+            raise ValueError("sample_rate_hz must be at least 8000 Hz.")
+        nyquist = self.sample_rate_hz / 2.0
+        if not (20.0 <= self.f_start_hz < self.f_end_hz < nyquist):
+            raise ValueError(
+                f"Invalid sweep band [{self.f_start_hz}, {self.f_end_hz}] Hz for fs={self.sample_rate_hz} Hz."
+            )
+        if self.duration_s <= 0.05:
+            raise ValueError("duration_s must be > 0.05 s.")
+        if self.fade_ms < 0.0 or (2.0 * self.fade_ms / 1000.0) >= self.duration_s:
+            raise ValueError("fade_ms is too long for duration_s.")
+        if self.pre_roll_s < 0.05:
+            raise ValueError("pre_roll_s must be >= 0.05 s.")
+        if self.post_roll_s < 0.15:
+            raise ValueError("post_roll_s must be >= 0.15 s.")
+        if self.gap_s < 0.15:
+            raise ValueError("gap_s must be >= 0.15 s.")
+        if self.repetitions < 1:
+            raise ValueError("repetitions must be >= 1.")
+        if self.amplitude_dbfs > -1.0 or self.amplitude_dbfs < -48.0:
+            raise ValueError("amplitude_dbfs must be within [-48, -1] dBFS for safe playback.")
+
+    @property
+    def effective_bandwidth_hz(self) -> float:
+        return max(1.0, self.f_end_hz - self.f_start_hz)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ExcitationConfig:
+        return cls(
+            method=data.get("method", "ess"),
+            sample_rate_hz=int(data["sample_rate_hz"]),
+            f_start_hz=float(data["f_start_hz"]),
+            f_end_hz=float(data["f_end_hz"]),
+            duration_s=float(data.get("duration_s", 0.8)),
+            fade_ms=float(data.get("fade_ms", 15.0)),
+            pre_roll_s=float(data.get("pre_roll_s", 0.22)),
+            post_roll_s=float(data.get("post_roll_s", 0.40)),
+            gap_s=float(data.get("gap_s", 0.40)),
+            repetitions=int(data.get("repetitions", 5)),
+            amplitude_dbfs=float(data.get("amplitude_dbfs", -12.0)),
+            continuous_stream=bool(data.get("continuous_stream", True)),
+        )
+
+
+@dataclass
+class AudioDeviceConfig:
+    """Negotiated native audio I/O configuration persisted across runs."""
+
+    input_id: int | None
+    output_id: int | None
+    input_name: str
+    output_name: str
+    host_api_name: str
+    sample_rate_hz: int
+    input_channels: int = 1
+    output_channels: int = 1
+    selected_input_channel: int = 0
+    selected_output_channel: int = 0
+    audio_mode: str = "shared"
+    dtype: str = "float32"
+    gain_note: str = "manual_system_gain"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AudioDeviceConfig:
+        return cls(
+            input_id=data.get("input_id"),
+            output_id=data.get("output_id"),
+            input_name=str(data.get("input_name", "unknown")),
+            output_name=str(data.get("output_name", "unknown")),
+            host_api_name=str(data.get("host_api_name", "unknown")),
+            sample_rate_hz=int(data["sample_rate_hz"]),
+            input_channels=int(data.get("input_channels", 1)),
+            output_channels=int(data.get("output_channels", 1)),
+            selected_input_channel=int(data.get("selected_input_channel", 0)),
+            selected_output_channel=int(data.get("selected_output_channel", 0)),
+            audio_mode=str(data.get("audio_mode", "shared")),
+            dtype=str(data.get("dtype", "float32")),
+            gain_note=str(data.get("gain_note", "manual_system_gain")),
+        )
+
+
+@dataclass
+class DetectionConfig:
+    """Conservative, configurable thresholds for candidate detection and quality gates."""
+
+    use_hilbert_envelope: bool = True
+    apply_bandpass: bool = True
+    near_end_exclusion_cm: float = 12.0
+    far_end_margin_cm: float = 8.0
+    threshold_noise_sigma: float = 6.0
+    min_peak_relative_to_direct: float = 0.008
+    min_prominence_sigma: float = 4.0
+    min_sweep_agreement_fraction: float = 0.6
+    max_repeatability_spread_cm: float = 8.0
+    min_direct_peak_amplitude: float = 1e-4
+    max_clipping_fraction: float = 0.001
+    clip_threshold: float = 0.99
+    min_direct_snr_db: float = 12.0
+    min_cancellation_db: float = 8.0
+    target_cancellation_db: float = 18.0
+    gain_bounds: tuple[float, float] = (0.5, 2.0)
+    max_alignment_shift_ms: float = 40.0
+    direct_window_pre_ms: float = 0.8
+    direct_window_post_ms: float = 2.0
+    min_valid_sweeps: int = 3
+    reverberation_tolerance_factor: float = 1.25
+    stft_nperseg_48k: int = 64
+    stft_hop: int = 3
+    stft_nfft: int = 256
+    validated_fault_classes: list[str] = field(default_factory=list)
+
+    @classmethod
+    def for_geometry(cls, geometry: PipeGeometry) -> DetectionConfig:
+        """Return detection parameters adapted to pipe length (e.g. short <=75 cm pipes)."""
+        if geometry.length_cm <= 75.0:
+            # On a 50 cm pipe, a 25 cm reflection arrives at ~1.45 ms; keep the direct
+            # alignment window tightly around t=0 so internal echoes never skew gain/alignment.
+            return cls(
+                near_end_exclusion_cm=9.0,
+                far_end_margin_cm=6.0,
+                direct_window_pre_ms=0.45,
+                direct_window_post_ms=0.45,
+                stft_nperseg_48k=32,
+                stft_hop=2,
+                stft_nfft=256,
+            )
+        return cls()
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)

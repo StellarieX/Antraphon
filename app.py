@@ -1,0 +1,1144 @@
+"""ANTRAPHON Streamlit Instrument — Precision Live Acoustic Pipe Reflectometry."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import socket
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import segno
+import streamlit as st
+from dotenv import load_dotenv
+
+from antraphon.audio import (
+    list_audio_devices,
+    negotiate_audio_config,
+    play_and_record,
+    recommend_default_devices,
+    run_two_level_selftest,
+    select_stable_input_channel,
+)
+from antraphon.calibration import (
+    CalibrationSession,
+    attach_cap_calibration,
+    build_open_calibration,
+    load_active_calibration,
+    validate_calibration_compatibility,
+)
+from antraphon.config import DetectionConfig, ExcitationConfig, PipeGeometry
+from antraphon.detection import ScanAnalysisResult, analyze_scan
+from antraphon.diagnostics import (
+    build_ai_measurement_packet,
+    get_ai_runtime_status,
+    run_multimodal_diagnostics,
+)
+from antraphon.dsp import process_sweep_segments
+from antraphon.excitation import (
+    band_advisory,
+    build_playback_schedule,
+    generate_excitation,
+    segment_continuous_recording,
+)
+from antraphon.plots import generate_all_scan_plots
+from antraphon.storage import (
+    create_scan_id,
+    export_scan_bundle_zip,
+    replay_saved_scan,
+    save_scan_artifacts,
+)
+
+load_dotenv()
+
+APP_ROOT = Path(__file__).resolve().parent
+ASSETS_LOGO = APP_ROOT / "assets" / "ANTRAPHON_Logo.png"
+RUNS_DIR = APP_ROOT / "runs"
+
+
+def _init_state() -> None:
+    defaults: dict[str, Any] = {
+        "scan_in_progress": False,
+        "last_result": None,
+        "last_session": None,
+        "last_plots": None,
+        "last_scan_dir": None,
+        "last_selftest": None,
+        "ai_reports": {},
+        "ai_opt_in": False,
+        "iphone_mirror_enabled": True,
+        "last_synced_scan_id": None,
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+
+def _detect_lan_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return str(s.getsockname()[0])
+    except OSError:
+        return "127.0.0.1"
+
+
+def _qr_svg_data_uri(url: str) -> str:
+    qr = segno.make(url, error="m")
+    buf = io.BytesIO()
+    qr.save(buf, kind="svg", scale=5, border=2, dark="#111111", light="#FFFFFF")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/svg+xml;base64,{b64}"
+
+
+def _load_archived_scan_into_state(scan_dir: Path) -> bool:
+    """Load an already-computed scan (e.g. from iPhone bridge) into UI state without re-running DSP."""
+    meta_path = scan_dir / "scan_metadata.json"
+    if not meta_path.is_file():
+        return False
+    raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    summary = raw["summary"]
+    session = CalibrationSession.from_manifest_dict(raw["calibration_manifest"])
+
+    from antraphon.detection import CandidatePeak
+
+    candidates = [
+        CandidatePeak(
+            sample_index=int(c.get("sample_index", 0)),
+            time_s=float(c.get("time_s", 0.0)),
+            distance_cm=float(c["distance_cm"]),
+            envelope_amplitude=float(c.get("envelope_amplitude", 0.0)),
+            signed_amplitude=float(c.get("signed_amplitude", 0.0)),
+            prominence=float(c.get("prominence", 0.0)),
+            snr_sigma=float(c.get("snr_sigma", 0.0)),
+            region=c.get("region", "internal"),
+            label=str(c.get("label", "")),
+            sweep_agreement_fraction=c.get("sweep_agreement_fraction"),
+            sweep_spread_cm=c.get("sweep_spread_cm"),
+            reverberation_note=c.get("reverberation_note"),
+            cap_normalized_amplitude_index=c.get("cap_normalized_amplitude_index"),
+        )
+        for c in summary.get("candidate_peaks", [])
+    ]
+
+    qm = dict(summary.get("quality_metrics", {}))
+    result = ScanAnalysisResult(
+        scan_id=str(summary["scan_id"]),
+        mode=summary.get("mode", "live"),
+        dsp_status=summary.get("dsp_status", "inconclusive"),
+        estimated_location_cm=summary.get("estimated_location_cm"),
+        nominal_resolution_cm=float(summary.get("nominal_resolution_cm", 0.0)),
+        sample_spacing_cm=0.0,
+        repeatability_spread_cm=summary.get("repeatability_spread_cm"),
+        calibration_valid=bool(summary.get("calibration_valid", True)),
+        cap_reference_valid=bool(summary.get("cap_reference_valid", False)),
+        range_origin_mode=qm.get("range_origin_mode", "direct_approximate"),
+        near_end_exclusion_cm=0.0,
+        far_end_start_cm=0.0,
+        detection_threshold=float(qm.get("detection_threshold", 0.0)),
+        noise_sigma=float(qm.get("noise_sigma", 0.0)),
+        time_s=np.empty(0, dtype=np.float64),
+        distance_cm=np.empty(0, dtype=np.float64),
+        h_base=np.empty(0, dtype=np.float64),
+        h_scan=np.empty(0, dtype=np.float64),
+        h_delta=np.empty(0, dtype=np.float64),
+        h_delta_envelope=np.empty(0, dtype=np.float64),
+        spectral_map=None,  # type: ignore[arg-type]
+        candidate_peaks=candidates,
+        quality_metrics=qm,
+        warnings=list(summary.get("warnings", [])),
+        validated_fault_classes=list(summary.get("validated_fault_classes", [])),
+    )
+
+    plot_names = {
+        "pipe_schematic": "pipe_schematic.png",
+        "diagnostic_sheet": "diagnostic_sheet.png",
+        "signed_reflectogram": "signed_reflectogram.png",
+        "differential_reflectogram": "differential_reflectogram.png",
+        "spectral_reflectogram": "spectral_reflectogram.png",
+    }
+    plots = {k: scan_dir / fname for k, fname in plot_names.items() if (scan_dir / fname).is_file()}
+
+    ai_report_path = scan_dir / "ai_report.json"
+    if ai_report_path.is_file():
+        st.session_state["ai_reports"][result.scan_id] = json.loads(
+            ai_report_path.read_text(encoding="utf-8")
+        )
+
+    st.session_state["last_result"] = result
+    st.session_state["last_session"] = session
+    st.session_state["last_plots"] = plots
+    st.session_state["last_scan_dir"] = scan_dir
+    st.session_state["last_synced_scan_id"] = result.scan_id
+    return True
+
+
+def _check_and_sync_latest_scan() -> bool:
+    """Check runs/latest_scan.json and load any newer scan (e.g. captured on iPhone)."""
+    latest_path = RUNS_DIR / "latest_scan.json"
+    if not latest_path.is_file():
+        return False
+    try:
+        latest = json.loads(latest_path.read_text(encoding="utf-8"))
+        scan_id = str(latest.get("scan_id", ""))
+        if not scan_id or scan_id == st.session_state.get("last_synced_scan_id"):
+            return False
+        current = st.session_state.get("last_result")
+        if current is not None and current.scan_id == scan_id:
+            st.session_state["last_synced_scan_id"] = scan_id
+            return False
+        scan_dir = RUNS_DIR / latest["scan_dir"]
+        return _load_archived_scan_into_state(scan_dir)
+    except Exception:
+        return False
+
+
+def _render_iphone_companion_panel() -> None:
+    lan_ip = _detect_lan_ip()
+    phone_url = f"https://{lan_ip}:8502"
+    qr_uri = _qr_svg_data_uri(phone_url)
+    has_result = st.session_state.get("last_result") is not None
+
+    with st.expander("Use iPhone as Speaker + Mic (QR Code & Live Mirror)", expanded=not has_result):
+        q_col, info_col = st.columns([1.0, 2.6], vertical_alignment="center")
+        with q_col:
+            st.markdown(
+                f'<div style="background:#FFFFFF;border:1px solid #E4E4E0;border-radius:8px;padding:8px;display:inline-block;">'
+                f'<img src="{qr_uri}" alt="iPhone Sensor QR" style="width:148px;height:148px;display:block;" />'
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+        with info_col:
+            st.markdown(f"**Scan with iPhone Camera** -> `{phone_url}`")
+            st.caption(
+                "1. Open in iPhone Safari (tap *Show Details -> Visit this website* once).  \n"
+                "2. Hold the iPhone speaker & mic next to the open 20 mm pipe end and tap **Calibrate** -> **Scan**.  \n"
+                "3. Results mirror automatically onto this MacBook screen."
+            )
+            c1, c2 = st.columns([1.4, 1.0], vertical_alignment="center")
+            with c1:
+                st.checkbox(
+                    "Auto-mirror iPhone scans (every 2s)",
+                    key="iphone_mirror_enabled",
+                )
+            with c2:
+                if st.button("Sync Now", width="stretch"):
+                    st.session_state["last_synced_scan_id"] = None
+                    if _check_and_sync_latest_scan():
+                        st.rerun()
+
+
+@st.fragment(run_every=2)
+def _live_mirror_poller() -> None:
+    if not st.session_state.get("iphone_mirror_enabled", False):
+        return
+    if _check_and_sync_latest_scan():
+        st.rerun()
+
+
+def _try_load_active_calibration() -> tuple[CalibrationSession | None, str | None]:
+    try:
+        return load_active_calibration(RUNS_DIR), None
+    except FileNotFoundError:
+        return None, None
+    except Exception as exc:
+        return None, str(exc)
+
+
+def _inject_instrument_css() -> None:
+    st.markdown(
+        """
+        <style>
+        /* Hide default Streamlit deploy chrome and top rainbow strip */
+        [data-testid="stDecoration"],
+        [data-testid="stToolbar"],
+        #MainMenu,
+        footer {
+            display: none !important;
+        }
+        header[data-testid="stHeader"] {
+            background: transparent !important;
+            height: 0.5rem !important;
+        }
+
+        .block-container {
+            max-width: 980px;
+            padding-top: 1.75rem;
+            padding-bottom: 3rem;
+        }
+
+        /* Masthead */
+        .ap-masthead {
+            background: #FFFFFF;
+            border: 1px solid #E4E4E0;
+            border-radius: 10px;
+            padding: 18px 24px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 24px;
+            margin-bottom: 18px;
+        }
+        .ap-brand {
+            display: flex;
+            align-items: center;
+            gap: 18px;
+        }
+        .ap-brand img {
+            height: 44px;
+            width: auto;
+            display: block;
+        }
+        .ap-divider {
+            width: 1px;
+            height: 30px;
+            background: #E4E4E0;
+        }
+        .ap-tagline {
+            font-size: 0.9rem;
+            color: #57534E;
+            letter-spacing: 0.01em;
+            line-height: 1.3;
+        }
+        .ap-tagline strong {
+            display: block;
+            color: #111111;
+            font-weight: 600;
+            font-size: 0.92rem;
+        }
+        .ap-telemetry {
+            text-align: right;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.76rem;
+            color: #57534E;
+            line-height: 1.55;
+        }
+        .ap-telemetry .ap-hw {
+            color: #111111;
+            font-weight: 600;
+        }
+
+        /* Status pill */
+        .ap-status-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 10px 14px;
+            border-radius: 8px;
+            border: 1px solid #E4E4E0;
+            background: #FAFAF8;
+            margin-top: 8px;
+            margin-bottom: 14px;
+            font-size: 0.84rem;
+            color: #3F3F46;
+        }
+        .ap-dot {
+            display: inline-block;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            margin-right: 8px;
+            vertical-align: middle;
+        }
+        .ap-dot-ready { background: #0F766E; }
+        .ap-dot-idle  { background: #A1A1AA; }
+        .ap-dot-warn  { background: #B45309; }
+        .ap-mono {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.8rem;
+            color: #52525B;
+        }
+
+        /* Result banner */
+        .ap-result-banner {
+            border-radius: 10px;
+            padding: 16px 20px;
+            border: 1px solid #E4E4E0;
+            background: #FFFFFF;
+            margin-top: 6px;
+            margin-bottom: 16px;
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 12px;
+        }
+        .ap-result-banner.detected { border-left: 4px solid #B91C1C; }
+        .ap-result-banner.clear    { border-left: 4px solid #0F766E; }
+        .ap-result-banner.inconclusive { border-left: 4px solid #B45309; }
+
+        .ap-result-kicker {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.72rem;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            color: #71717A;
+            margin-bottom: 3px;
+        }
+        .ap-result-title {
+            font-size: 1.25rem;
+            font-weight: 650;
+            color: #111111;
+            margin: 0;
+        }
+        .ap-result-value {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 1.65rem;
+            font-weight: 700;
+            color: #B91C1C;
+        }
+        .ap-result-banner.clear .ap-result-value { color: #0F766E; }
+        .ap-result-banner.inconclusive .ap-result-value { color: #B45309; }
+
+        /* Metric cards */
+        .ap-metrics-grid {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 10px;
+            margin-bottom: 18px;
+        }
+        .ap-metric {
+            background: #FFFFFF;
+            border: 1px solid #E4E4E0;
+            border-radius: 8px;
+            padding: 12px 14px;
+        }
+        .ap-metric-label {
+            font-size: 0.72rem;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: #71717A;
+            margin-bottom: 4px;
+        }
+        .ap-metric-val {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 1.08rem;
+            font-weight: 600;
+            color: #111111;
+        }
+
+        /* Section labels */
+        .ap-section-label {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.73rem;
+            text-transform: uppercase;
+            letter-spacing: 0.09em;
+            color: #71717A;
+            margin: 18px 0 8px 0;
+        }
+
+        /* Clean button polish */
+        .stButton > button {
+            border-radius: 7px !important;
+            font-weight: 550 !important;
+            height: 42px !important;
+            border: 1px solid #D4D4CE !important;
+            transition: background-color 0.12s ease, border-color 0.12s ease !important;
+        }
+        .stButton > button[kind="secondary"] {
+            background: #FFFFFF !important;
+            color: #111111 !important;
+        }
+        .stButton > button[kind="secondary"]:hover:not(:disabled) {
+            background: #F4F4F0 !important;
+            border-color: #111111 !important;
+        }
+        .stButton > button[kind="primary"] {
+            background: #111111 !important;
+            color: #FFFFFF !important;
+            border-color: #111111 !important;
+        }
+        .stButton > button[kind="primary"]:hover:not(:disabled) {
+            background: #27272A !important;
+            border-color: #27272A !important;
+        }
+        .stButton > button:disabled {
+            opacity: 0.42 !important;
+        }
+
+        /* Container borders */
+        div[data-testid="stVerticalBlockBorderWrapper"] {
+            background: #FFFFFF;
+            border: 1px solid #E4E4E0 !important;
+            border-radius: 10px !important;
+        }
+
+        /* Expander polish */
+        div[data-testid="stExpander"] {
+            background: #FFFFFF;
+            border: 1px solid #E4E4E0 !important;
+            border-radius: 8px !important;
+        }
+        div[data-testid="stExpander"] details summary p {
+            font-size: 0.86rem;
+            font-weight: 550;
+            color: #27272A;
+        }
+
+        @media (max-width: 720px) {
+            .ap-masthead { flex-direction: column; align-items: flex-start; }
+            .ap-telemetry { text-align: left; }
+            .ap-metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _logo_data_uri() -> str | None:
+    if not ASSETS_LOGO.is_file():
+        return None
+    b64 = base64.b64encode(ASSETS_LOGO.read_bytes()).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
+
+def _render_masthead(
+    hw_line: str | None,
+    spec_line: str | None,
+) -> None:
+    logo_uri = _logo_data_uri()
+    logo_html = (
+        f'<img src="{logo_uri}" alt="ANTRAPHON" />'
+        if logo_uri
+        else '<span style="font-weight:700;font-size:1.25rem;letter-spacing:0.12em;">ANTRAPHON</span>'
+    )
+    telemetry_html = ""
+    if hw_line:
+        telemetry_html = (
+            f'<div class="ap-telemetry">'
+            f'<div class="ap-hw">{hw_line}</div>'
+            f'<div>{spec_line or ""}</div>'
+            f"</div>"
+        )
+    st.markdown(
+        f"""
+        <div class="ap-masthead">
+            <div class="ap-brand">
+                {logo_html}
+                <div class="ap-divider"></div>
+                <div class="ap-tagline">
+                    <strong>Listen beyond the visible.</strong>
+                    Acoustic Pipe Reflectometry
+                </div>
+            </div>
+            {telemetry_html}
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _render_results() -> None:
+    result: ScanAnalysisResult | None = st.session_state.get("last_result")
+    session: CalibrationSession | None = st.session_state.get("last_session")
+    plots: dict[str, Path] | None = st.session_state.get("last_plots")
+    scan_dir: Path | None = st.session_state.get("last_scan_dir")
+
+    if result is None or session is None:
+        return
+
+    # Authoritative DSP Result Banner
+    if result.dsp_status == "anomaly_detected" and result.estimated_location_cm is not None:
+        banner_cls = "detected"
+        title = "Possible Obstruction Detected"
+        value_txt = f"{result.estimated_location_cm:.1f} cm"
+    elif result.dsp_status == "no_detectable_anomaly":
+        banner_cls = "clear"
+        title = "No Detectable Internal Anomaly"
+        value_txt = "CLEAR"
+    else:
+        banner_cls = "inconclusive"
+        title = "Inconclusive Measurement"
+        value_txt = "RETRY"
+
+    st.markdown(
+        f"""
+        <div class="ap-result-banner {banner_cls}">
+            <div>
+                <div class="ap-result-kicker">{result.mode.upper()} · {result.scan_id} · {result.range_origin_mode.replace('_', ' ')}</div>
+                <div class="ap-result-title">{title}</div>
+            </div>
+            <div class="ap-result-value">{value_txt}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    spread_str = (
+        f"±{result.repeatability_spread_cm / 2.0:.1f} cm"
+        if result.repeatability_spread_cm is not None
+        else "—"
+    )
+    cancel_val = result.quality_metrics.get("direct_cancellation_db")
+    cancel_str = f"{cancel_val:.1f} dB" if isinstance(cancel_val, (int, float)) else "—"
+    kept = result.quality_metrics.get("kept_sweeps", "—")
+    total = result.quality_metrics.get("total_sweeps", "—")
+
+    st.markdown(
+        f"""
+        <div class="ap-metrics-grid">
+            <div class="ap-metric">
+                <div class="ap-metric-label">Nominal Resolution</div>
+                <div class="ap-metric-val">~{result.nominal_resolution_cm:.1f} cm</div>
+            </div>
+            <div class="ap-metric">
+                <div class="ap-metric-label">Sweep Spread</div>
+                <div class="ap-metric-val">{spread_str}</div>
+            </div>
+            <div class="ap-metric">
+                <div class="ap-metric-label">Direct Cancellation</div>
+                <div class="ap-metric-val">{cancel_str}</div>
+            </div>
+            <div class="ap-metric">
+                <div class="ap-metric-label">Sweeps Accepted</div>
+                <div class="ap-metric-val">{kept} / {total}</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # Primary acoustic plots inside a crisp white instrument panel
+    if plots:
+        with st.container(border=True):
+            if plots.get("pipe_schematic") and plots["pipe_schematic"].is_file():
+                st.image(str(plots["pipe_schematic"]), width="stretch")
+
+            v_tabs = st.tabs(["Diagnostic Sheet", "Signed & Differential", "Distance-Frequency Map", "Peaks & Quality"])
+            with v_tabs[0]:
+                if plots.get("diagnostic_sheet") and plots["diagnostic_sheet"].is_file():
+                    st.image(str(plots["diagnostic_sheet"]), width="stretch")
+            with v_tabs[1]:
+                if plots.get("signed_reflectogram") and plots["signed_reflectogram"].is_file():
+                    st.image(str(plots["signed_reflectogram"]), width="stretch")
+                if plots.get("differential_reflectogram") and plots["differential_reflectogram"].is_file():
+                    st.image(str(plots["differential_reflectogram"]), width="stretch")
+            with v_tabs[2]:
+                if plots.get("spectral_reflectogram") and plots["spectral_reflectogram"].is_file():
+                    st.image(str(plots["spectral_reflectogram"]), width="stretch")
+            with v_tabs[3]:
+                if result.candidate_peaks:
+                    st.dataframe(
+                        [
+                            {
+                                "Distance (cm)": c.distance_cm,
+                                "Region": c.region,
+                                "Classification": c.label,
+                                "Env Amp": c.envelope_amplitude,
+                                "Signed Amp": c.signed_amplitude,
+                                "SNR (σ)": c.snr_sigma,
+                                "Agreement": c.sweep_agreement_fraction,
+                                "Note": c.reverberation_note or "",
+                            }
+                            for c in result.candidate_peaks
+                        ],
+                        width="stretch",
+                        hide_index=True,
+                    )
+                else:
+                    st.caption("No peaks exceeded the configured detection threshold.")
+                if result.warnings:
+                    st.markdown("**Quality & Physics Notes**")
+                    for w in result.warnings:
+                        st.write(f"- {w}")
+
+    # Diagnostic interpretation & ZIP export
+    st.markdown('<div class="ap-section-label">Diagnostic Report & Export</div>', unsafe_allow_html=True)
+    with st.container(border=True):
+        ai_status = get_ai_runtime_status()
+        packet = build_ai_measurement_packet(result, session.geometry, session.excitation)
+        cached_reports: dict[str, dict[str, Any]] = st.session_state["ai_reports"]
+
+        c_opt, c_run, c_zip = st.columns([2.6, 1.1, 1.1], vertical_alignment="center")
+        with c_opt:
+            opt_in = st.checkbox(
+                "Send diagnostic PNG + measurement JSON to external vision model",
+                value=st.session_state["ai_opt_in"],
+                key="ai_opt_in_widget",
+                help="Raw microphone WAVs are never uploaded. Note: spectrograms can carry indirect traces of ambient speech.",
+            )
+            st.session_state["ai_opt_in"] = opt_in
+
+        cached = cached_reports.get(result.scan_id)
+        if cached is None:
+            img_list = [plots["diagnostic_sheet"]] if (plots and plots.get("diagnostic_sheet")) else []
+            rep = run_multimodal_diagnostics(
+                packet=packet,
+                image_paths=img_list,
+                opt_in_external_upload=bool(opt_in and ai_status["ready"]),
+            )
+            cached = rep.to_dict()
+            cached_reports[result.scan_id] = cached
+
+        with c_run:
+            if st.button("Analyze", width="stretch"):
+                img_list = [plots["diagnostic_sheet"]] if (plots and plots.get("diagnostic_sheet")) else []
+                with st.spinner("Interpreting scan evidence..."):
+                    rep = run_multimodal_diagnostics(
+                        packet=packet,
+                        image_paths=img_list,
+                        opt_in_external_upload=opt_in,
+                    )
+                cached = rep.to_dict()
+                cached_reports[result.scan_id] = cached
+                if scan_dir and scan_dir.is_dir():
+                    (scan_dir / "ai_report.json").write_text(json.dumps(cached, indent=2), encoding="utf-8")
+
+        with c_zip:
+            if scan_dir and scan_dir.is_dir():
+                zip_path = export_scan_bundle_zip(scan_dir)
+                st.download_button(
+                    label="Export ZIP",
+                    data=zip_path.read_bytes(),
+                    file_name=zip_path.name,
+                    mime="application/zip",
+                    width="stretch",
+                )
+
+        source_txt = (
+            f"External Vision Model ({cached['provider']} / {cached['model']})"
+            if cached["source"] == "multimodal_api"
+            else "Local Deterministic Summary (Offline)"
+        )
+        st.caption(f"Source: {source_txt}")
+        st.write(cached["summary"])
+
+        with st.expander("Observations, Hypotheses & Next Verification Step", expanded=False):
+            d1, d2 = st.columns(2)
+            with d1:
+                st.markdown("**Observations**")
+                for item in cached.get("observations", []):
+                    st.write(f"- {item}")
+                st.markdown("**Possible Explanations**")
+                for item in cached.get("possible_explanations", []):
+                    st.write(f"- {item}")
+            with d2:
+                st.markdown("**Limitations**")
+                for item in cached.get("limitations", []):
+                    st.write(f"- {item}")
+                st.markdown("**Recommended Next Test**")
+                st.write(cached.get("recommended_next_test", ""))
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title="ANTRAPHON — Acoustic Pipe Reflectometry",
+        layout="centered",
+        initial_sidebar_state="collapsed",
+    )
+    _init_state()
+    _inject_instrument_css()
+
+    try:
+        devices = list_audio_devices()
+    except Exception as exc:
+        _render_masthead(None, None)
+        st.error(f"Could not access system audio devices: {exc}")
+        return
+
+    inputs = [d for d in devices if d.max_input_channels > 0]
+    outputs = [d for d in devices if d.max_output_channels > 0]
+    if not inputs or not outputs:
+        _render_masthead(None, None)
+        st.error("No usable microphone and speaker detected. Check system audio permissions.")
+        return
+
+    rec_in, rec_out = recommend_default_devices(devices)
+    in_default_idx = next((i for i, d in enumerate(inputs) if rec_in and d.device_id == rec_in.device_id), 0)
+    out_default_idx = next((i for i, d in enumerate(outputs) if rec_out and d.device_id == rec_out.device_id), 0)
+
+    sel_in_dev = st.session_state.get("adv_in_dev", inputs[in_default_idx])
+    sel_out_dev = st.session_state.get("adv_out_dev", outputs[out_default_idx])
+    if sel_in_dev.device_id not in {d.device_id for d in inputs}:
+        sel_in_dev = inputs[in_default_idx]
+    if sel_out_dev.device_id not in {d.device_id for d in outputs}:
+        sel_out_dev = outputs[out_default_idx]
+
+    diameter_mm = float(st.session_state.get("adv_diameter_mm", 20.0))
+    standoff_cm = float(st.session_state.get("adv_standoff_cm", 0.0))
+    temp_c = float(st.session_state.get("adv_temp_c", 25.0))
+    f_start = float(st.session_state.get("adv_f_start", 1000.0))
+    f_end = float(st.session_state.get("adv_f_end", 8000.0))
+    repetitions = int(st.session_state.get("adv_repetitions", 7))
+    amp_dbfs = float(st.session_state.get("adv_amp_dbfs", -12.0))
+    method = str(st.session_state.get("adv_method", "ess"))
+    prefer_exclusive = bool(st.session_state.get("adv_exclusive", False))
+
+    audio_fallback_note: str | None = None
+    try:
+        audio_cfg, neg_warnings = negotiate_audio_config(
+            input_id=sel_in_dev.device_id,
+            output_id=sel_out_dev.device_id,
+            prefer_exclusive=prefer_exclusive,
+        )
+    except Exception as exc:
+        # Automatically fall back to recommended local built-in devices if a device (e.g. Continuity iPhone Mic)
+        # fails Core Audio / PortAudio check (-9986), so the UI never locks the user out.
+        fallback_in = inputs[in_default_idx]
+        fallback_out = outputs[out_default_idx]
+        try:
+            audio_cfg, neg_warnings = negotiate_audio_config(
+                input_id=fallback_in.device_id,
+                output_id=fallback_out.device_id,
+                prefer_exclusive=False,
+            )
+            sel_in_dev = fallback_in
+            sel_out_dev = fallback_out
+            st.session_state["adv_in_dev"] = fallback_in
+            st.session_state["adv_out_dev"] = fallback_out
+            audio_fallback_note = (
+                f"Selected audio pair could not open ({exc}). "
+                f"Automatically switched to {fallback_in.name} → {fallback_out.name}. "
+                "For iPhone speaker + mic, open the iPhone Full-Duplex Sensor URL in Safari."
+            )
+        except Exception as fallback_exc:
+            _render_masthead(None, None)
+            st.error(f"Audio negotiation failed: {exc} (fallback also failed: {fallback_exc})")
+            return
+
+    _render_masthead(
+        hw_line=f"{audio_cfg.input_name} → {audio_cfg.output_name}",
+        spec_line=(
+            f"{audio_cfg.sample_rate_hz / 1000:.1f} kHz · {diameter_mm:.0f} mm ID · "
+            f"{f_start / 1000:.1f}–{f_end / 1000:.1f} kHz {method.upper()} · {temp_c:.0f} °C"
+        ),
+    )
+    if audio_fallback_note:
+        st.warning(audio_fallback_note)
+
+    # Primary Instrument Control Deck
+    with st.container(border=True):
+        col_len, col_cal, col_scan = st.columns([1.15, 1.4, 1.45], vertical_alignment="bottom")
+        with col_len:
+            length_cm = st.number_input(
+                "Pipe Length (cm)",
+                min_value=15.0,
+                max_value=1000.0,
+                value=50.0,
+                step=1.0,
+            )
+
+        geometry = PipeGeometry(
+            length_cm=float(length_cm),
+            inner_diameter_mm=diameter_mm,
+            standoff_cm=standoff_cm,
+            temperature_c=temp_c,
+            temperature_assumed=False,
+            fixture_id="default",
+        )
+        exc_cfg = ExcitationConfig(
+            method=method,  # type: ignore[arg-type]
+            sample_rate_hz=audio_cfg.sample_rate_hz,
+            f_start_hz=f_start,
+            f_end_hz=f_end,
+            duration_s=0.8,
+            repetitions=repetitions,
+            amplitude_dbfs=amp_dbfs,
+        )
+        det_cfg = DetectionConfig.for_geometry(geometry)
+
+        active_cal, cal_err = _try_load_active_calibration()
+        cal_ready = False
+        compat_reasons: list[str] = []
+        if active_cal is not None:
+            cal_ready, compat_reasons = validate_calibration_compatibility(
+                active_cal,
+                audio_cfg=audio_cfg,
+                geometry=geometry,
+                excitation=exc_cfg,
+                live_devices=devices,
+            )
+
+        busy = bool(st.session_state["scan_in_progress"])
+
+        with col_cal:
+            cal_clicked = st.button(
+                "1. Calibrate Empty Pipe",
+                disabled=busy,
+                width="stretch",
+            )
+        with col_scan:
+            scan_clicked = st.button(
+                "2. Scan Pipe",
+                type="primary",
+                disabled=(busy or not cal_ready),
+                width="stretch",
+            )
+
+        # Single crisp telemetry bar
+        if cal_ready and active_cal is not None:
+            cap_tag = " · CAP ANCHORED" if (active_cal.cap and active_cal.cap.cap_valid) else " · OPEN BASELINE"
+            st.markdown(
+                f'<div class="ap-status-bar">'
+                f'<span><span class="ap-dot ap-dot-ready"></span>Baseline calibrated — place obstruction inside pipe and press <strong>2. Scan Pipe</strong>.</span>'
+                f'<span class="ap-mono">L={active_cal.geometry.length_cm:.0f} cm{cap_tag}</span>'
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+        elif active_cal is not None and compat_reasons:
+            st.markdown(
+                f'<div class="ap-status-bar">'
+                f'<span><span class="ap-dot ap-dot-warn"></span>Settings changed — recalibrate empty pipe ({compat_reasons[0]})</span>'
+                f'<span class="ap-mono">RECALIBRATE</span>'
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+        elif cal_err:
+            st.markdown(
+                f'<div class="ap-status-bar">'
+                f'<span><span class="ap-dot ap-dot-warn"></span>{cal_err}</span>'
+                f'<span class="ap-mono">CHECK BASELINE</span>'
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                '<div class="ap-status-bar">'
+                '<span><span class="ap-dot ap-dot-idle"></span>Keep both pipe ends open near the speaker and mic, then press <strong>1. Calibrate Empty Pipe</strong>.</span>'
+                '<span class="ap-mono">UNCALIBRATED</span>'
+                "</div>",
+                unsafe_allow_html=True,
+            )
+
+    # Step 1 handler: Calibrate Empty Pipe
+    if cal_clicked:
+        st.session_state["scan_in_progress"] = True
+        try:
+            exc_cfg.validate()
+            with st.spinner("Capturing empty-pipe acoustic baseline..."):
+                sweep = generate_excitation(exc_cfg)
+                schedule = build_playback_schedule(
+                    sweep,
+                    repetitions=exc_cfg.repetitions,
+                    output_channels=audio_cfg.output_channels,
+                    selected_output_channel=audio_cfg.selected_output_channel,
+                )
+                capture = play_and_record(schedule.playback_2d, audio_cfg)
+                if capture.raw_audio.shape[1] > 1:
+                    best_ch = select_stable_input_channel(capture.raw_audio)
+                    audio_cfg.selected_input_channel = best_ch
+                    mono = capture.raw_audio[:, best_ch].astype(np.float64)
+                else:
+                    mono = capture.selected_mono
+                session, _ = build_open_calibration(
+                    raw_audio=capture.raw_audio,
+                    selected_mono=mono,
+                    schedule=schedule,
+                    sweep=sweep,
+                    audio_cfg=audio_cfg,
+                    geometry=geometry,
+                    det_cfg=det_cfg,
+                    runs_dir=RUNS_DIR,
+                    mode="live",
+                    clip_fraction=capture.clipping_fraction,
+                    is_silent=capture.is_silent,
+                    stream_flags=capture.status_flags,
+                    activate=True,
+                )
+            if not session.valid:
+                st.error("Baseline failed quality gates: " + "; ".join(session.warnings))
+        except Exception as exc:
+            st.error(f"Calibration error: {exc}")
+        finally:
+            st.session_state["scan_in_progress"] = False
+        st.rerun()
+
+    # Step 2 handler: Scan Pipe
+    if scan_clicked and active_cal is not None:
+        st.session_state["scan_in_progress"] = True
+        try:
+            with st.spinner("Playing sweep and measuring pipe reflections..."):
+                scan_det_cfg = DetectionConfig.for_geometry(active_cal.geometry)
+                sweep = generate_excitation(active_cal.excitation)
+                schedule = build_playback_schedule(
+                    sweep,
+                    repetitions=active_cal.excitation.repetitions,
+                    output_channels=active_cal.audio.output_channels,
+                    selected_output_channel=active_cal.audio.selected_output_channel,
+                )
+                capture = play_and_record(schedule.playback_2d, active_cal.audio)
+                segments = segment_continuous_recording(capture.selected_mono, schedule)
+                clip_flags = [
+                    bool(
+                        np.mean(np.abs(s.samples) >= scan_det_cfg.clip_threshold)
+                        > scan_det_cfg.max_clipping_fraction
+                    )
+                    for s in segments
+                ]
+                assert active_cal.h_base is not None and active_cal.baseline_mad is not None
+                scan_agg, _ = process_sweep_segments(
+                    segments=segments,
+                    sweep=sweep,
+                    det_cfg=scan_det_cfg,
+                    ref_ir=active_cal.h_base,
+                    window_post_s=active_cal.window_post_s,
+                    window_pre_s=active_cal.window_pre_s,
+                    clip_flags=clip_flags,
+                )
+                scan_id = create_scan_id("live")
+                result = analyze_scan(
+                    scan_id=scan_id,
+                    mode="live",
+                    scan_agg=scan_agg,
+                    h_base=active_cal.h_base,
+                    baseline_mad=active_cal.baseline_mad,
+                    geometry=active_cal.geometry,
+                    excitation=active_cal.excitation,
+                    det_cfg=scan_det_cfg,
+                    calibration_valid=active_cal.valid,
+                    t_cap_s=(
+                        active_cal.cap.t_cap_s
+                        if (active_cal.cap and active_cal.cap.cap_valid)
+                        else None
+                    ),
+                    cap_reference_valid=bool(active_cal.cap and active_cal.cap.cap_valid),
+                    cap_peak_amplitude=(
+                        active_cal.cap.cap_peak_amplitude
+                        if (active_cal.cap and active_cal.cap.cap_valid)
+                        else None
+                    ),
+                    raw_clipping_fraction=capture.clipping_fraction,
+                    raw_is_silent=capture.is_silent,
+                    stream_flags=capture.status_flags,
+                    extra_warnings=neg_warnings + band_advisory(active_cal.excitation, active_cal.geometry),
+                )
+                scan_dir = RUNS_DIR / "scans" / scan_id
+                plots = generate_all_scan_plots(result, active_cal.geometry, active_cal.excitation, scan_dir)
+                save_scan_artifacts(RUNS_DIR, result, active_cal, capture.raw_audio, plot_paths=plots)
+                st.session_state["last_result"] = result
+                st.session_state["last_session"] = active_cal
+                st.session_state["last_plots"] = plots
+                st.session_state["last_scan_dir"] = scan_dir
+        except Exception as exc:
+            st.error(f"Scan error: {exc}")
+        finally:
+            st.session_state["scan_in_progress"] = False
+
+    # Sync any newly completed iPhone scan before rendering
+    _check_and_sync_latest_scan()
+    _render_iphone_companion_panel()
+    _live_mirror_poller()
+
+    # Results rendered prominently right below
+    _render_results()
+
+    # Tucked-away Settings & Tools Drawer at the bottom
+    with st.expander("Instrument Settings & Calibration Tools", expanded=False):
+        st.caption("Optional overrides — defaults are pre-configured for a 50 cm × 20 mm pipe at 25 °C.")
+        a1, a2 = st.columns(2)
+        with a1:
+            st.selectbox(
+                "Input Device (Microphone)",
+                inputs,
+                index=next((i for i, d in enumerate(inputs) if d.device_id == sel_in_dev.device_id), in_default_idx),
+                format_func=lambda d: f"[{d.device_id}] {d.name} ({d.host_api_name})",
+                key="adv_in_dev",
+            )
+            st.number_input("Inner Diameter (mm)", 5.0, 300.0, diameter_mm, 1.0, key="adv_diameter_mm")
+            st.number_input("Sweep Start (Hz)", 200.0, 6000.0, f_start, 100.0, key="adv_f_start")
+            st.slider("Sweep Level (dBFS)", -24.0, -6.0, amp_dbfs, 1.0, key="adv_amp_dbfs")
+        with a2:
+            st.selectbox(
+                "Output Device (Speaker)",
+                outputs,
+                index=next((i for i, d in enumerate(outputs) if d.device_id == sel_out_dev.device_id), out_default_idx),
+                format_func=lambda d: f"[{d.device_id}] {d.name} ({d.host_api_name})",
+                key="adv_out_dev",
+            )
+            st.number_input("Standoff Length S (cm)", 0.0, 200.0, standoff_cm, 1.0, key="adv_standoff_cm")
+            st.number_input("Sweep End (Hz)", 1000.0, 12000.0, f_end, 100.0, key="adv_f_end")
+            st.slider("Sweep Repetitions", 3, 9, repetitions, key="adv_repetitions")
+
+        t1, t2, t3 = st.columns(3)
+        with t1:
+            st.number_input("Room Temp (°C)", -10.0, 50.0, temp_c, 0.5, key="adv_temp_c")
+        with t2:
+            st.selectbox("Excitation", ["ess", "linear_chirp"], index=0 if method == "ess" else 1, key="adv_method")
+        with t3:
+            st.checkbox("WASAPI Exclusive (Windows)", value=prefer_exclusive, key="adv_exclusive")
+
+        st.divider()
+        tb1, tb2 = st.columns(2)
+        with tb1:
+            if st.button("Attach Far-End Rigid Cap Anchor", disabled=(busy or not cal_ready), width="stretch"):
+                st.session_state["scan_in_progress"] = True
+                try:
+                    assert active_cal is not None
+                    with st.spinner("Capturing far-end rigid cap reference..."):
+                        sweep = generate_excitation(active_cal.excitation)
+                        schedule = build_playback_schedule(
+                            sweep,
+                            repetitions=active_cal.excitation.repetitions,
+                            output_channels=active_cal.audio.output_channels,
+                            selected_output_channel=active_cal.audio.selected_output_channel,
+                        )
+                        capture = play_and_record(schedule.playback_2d, active_cal.audio)
+                        _, cap_data = attach_cap_calibration(
+                            open_session=active_cal,
+                            raw_audio=capture.raw_audio,
+                            selected_mono=capture.selected_mono,
+                            schedule=schedule,
+                            sweep=sweep,
+                            audio_cfg=active_cal.audio,
+                            det_cfg=DetectionConfig.for_geometry(active_cal.geometry),
+                            runs_dir=RUNS_DIR,
+                            activate=True,
+                        )
+                    if cap_data.cap_valid:
+                        st.success(f"Cap anchor locked at t_cap = {cap_data.t_cap_s * 1000:.2f} ms.")
+                    else:
+                        st.warning("Cap response weak; retained open-pipe baseline without cap anchor.")
+                except Exception as exc:
+                    st.error(f"Cap calibration failed: {exc}")
+                finally:
+                    st.session_state["scan_in_progress"] = False
+                st.rerun()
+
+        with tb2:
+            if st.button("Run Audio Self-Test (+6 dB)", disabled=busy, width="stretch"):
+                st.session_state["scan_in_progress"] = True
+                try:
+                    with st.spinner("Testing speaker/mic linearity (-18 & -12 dBFS)..."):
+                        st.session_state["last_selftest"] = run_two_level_selftest(audio_cfg, exc_cfg)
+                except Exception as exc:
+                    st.error(f"Self-test failed: {exc}")
+                finally:
+                    st.session_state["scan_in_progress"] = False
+
+        if st.session_state.get("last_selftest") is not None:
+            st.json(st.session_state["last_selftest"].to_dict())
+
+        # Replay appears only after live scans exist
+        scans_root = RUNS_DIR / "scans"
+        saved_scans = (
+            sorted(
+                [p for p in scans_root.iterdir() if p.is_dir() and (p / "scan_metadata.json").is_file()],
+                reverse=True,
+            )
+            if scans_root.is_dir()
+            else []
+        )
+        if saved_scans:
+            st.divider()
+            r1, r2 = st.columns([3, 1], vertical_alignment="bottom")
+            with r1:
+                pick = st.selectbox("Replay Recorded Scan", saved_scans, format_func=lambda p: p.name)
+            with r2:
+                if st.button("Replay", width="stretch"):
+                    result, session, raw_audio = replay_saved_scan(pick, runs_dir=RUNS_DIR)
+                    out_dir = RUNS_DIR / "scans" / result.scan_id
+                    plots = generate_all_scan_plots(result, session.geometry, session.excitation, out_dir)
+                    save_scan_artifacts(RUNS_DIR, result, session, raw_audio, plot_paths=plots)
+                    st.session_state["last_result"] = result
+                    st.session_state["last_session"] = session
+                    st.session_state["last_plots"] = plots
+                    st.session_state["last_scan_dir"] = out_dir
+                    st.rerun()
+
+
+if __name__ == "__main__":
+    main()

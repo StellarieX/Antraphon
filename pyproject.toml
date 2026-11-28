@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "antraphon"
+version = "0.1.0"
+description = "AI-assisted acoustic pipe reflectometry using commodity speaker and microphone hardware."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26,<3",
+    "scipy>=1.13,<2",
+    "matplotlib>=3.8,<4",
+    "sounddevice>=0.4.7,<1",
+    "streamlit>=1.36,<2",
+    "python-dotenv>=1.0,<2",
+    "segno>=1.6,<2",
+]
+
+[project.optional-dependencies]
+ai = [
+    "openai>=1.40,<4",
+    "google-genai>=0.5,<2",
+]
+dev = [
+    "pytest>=8.0,<10",
+]
+
+[tool.setuptools.packages.find]
+include = ["antraphon*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
