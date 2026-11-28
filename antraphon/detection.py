@@ -182,6 +182,27 @@ def annotate_reverberation_multiples(
             )
 
 
+def compute_far_end_shadowing(
+    h_base: np.ndarray,
+    h_scan: np.ndarray,
+    distance_cm: np.ndarray,
+    geometry: PipeGeometry,
+    noise_sigma: float,
+    direct_peak: float,
+    use_hilbert: bool = True,
+) -> float | None:
+    """Measure fractional far-end open-pipe echo attenuation relative to empty baseline."""
+    far_half_cm = max(5.0, 0.08 * geometry.length_cm)
+    far_mask = np.abs(distance_cm - geometry.length_cm) <= far_half_cm
+    if not np.any(far_mask):
+        return None
+    base_far_env = float(np.max(compute_envelope(h_base[far_mask], use_hilbert=use_hilbert)))
+    scan_far_env = float(np.max(compute_envelope(h_scan[far_mask], use_hilbert=use_hilbert)))
+    if base_far_env >= max(3.5 * noise_sigma, 0.015 * max(direct_peak, 1e-6)):
+        return float(np.clip(1.0 - (scan_far_env / base_far_env), 0.0, 1.0))
+    return None
+
+
 def estimate_occlusion_severity(
     primary: CandidatePeak,
     h_base: np.ndarray,
@@ -201,14 +222,15 @@ def estimate_occlusion_severity(
     Returns ``(severity_label, far_end_shadowing_ratio)``. This is an empirical acoustic
     indicator, not a certified geometric cross-sectional blockage measurement.
     """
-    far_half_cm = max(5.0, 0.08 * geometry.length_cm)
-    far_mask = np.abs(distance_cm - geometry.length_cm) <= far_half_cm
-    shadowing: float | None = None
-    if np.any(far_mask):
-        base_far_env = float(np.max(compute_envelope(h_base[far_mask], use_hilbert=use_hilbert)))
-        scan_far_env = float(np.max(compute_envelope(h_scan[far_mask], use_hilbert=use_hilbert)))
-        if base_far_env >= max(3.5 * noise_sigma, 0.015 * max(direct_peak, 1e-6)):
-            shadowing = float(np.clip(1.0 - (scan_far_env / base_far_env), 0.0, 1.0))
+    shadowing = compute_far_end_shadowing(
+        h_base=h_base,
+        h_scan=h_scan,
+        distance_cm=distance_cm,
+        geometry=geometry,
+        noise_sigma=noise_sigma,
+        direct_peak=direct_peak,
+        use_hilbert=use_hilbert,
+    )
 
     if primary.cap_normalized_amplitude_index is not None:
         refl_index = float(primary.cap_normalized_amplitude_index)
@@ -361,15 +383,34 @@ def analyze_scan(
     near_end_excl_cm = max(det_cfg.near_end_exclusion_cm, 1.5 * nominal_resolution_cm)
     far_end_start_cm = geometry.length_cm - max(det_cfg.far_end_margin_cm, 1.5 * nominal_resolution_cm)
 
-    # Estimate robust noise sigma on internal pipe region from baseline MAD and scan delta MAD
+    # Estimate robust noise sigma from signal-free repeatability & quiet regions.
+    # On short pipes (internal span <= 75 cm), a real obstruction plus its band-limited
+    # pulse can span a large fraction of the interior, so using MAD(h_delta[internal_mask])
+    # self-masks real echoes by treating the reflection itself as noise.
     internal_mask = (distance_cm >= near_end_excl_cm) & (distance_cm <= far_end_start_cm)
+    internal_span_cm = max(0.0, far_end_start_cm - near_end_excl_cm)
+    pre_delta_sigma = (
+        1.4826 * float(np.median(np.abs(h_delta[quiet_mask] - np.median(h_delta[quiet_mask]))))
+        if np.any(quiet_mask)
+        else 0.0
+    )
+    late_mask = distance_cm > (geometry.length_cm + 20.0)
+    late_delta_sigma = (
+        1.4826 * float(np.median(np.abs(h_delta[late_mask] - np.median(h_delta[late_mask]))))
+        if np.any(late_mask)
+        else 0.0
+    )
     if np.any(internal_mask):
         base_sigma = float(np.median(baseline_mad[internal_mask]))
-        delta_vals = h_delta[internal_mask]
-        delta_sigma = 1.4826 * float(np.median(np.abs(delta_vals - np.median(delta_vals))))
-        noise_sigma = max(base_sigma, delta_sigma, quiet_noise, 1e-6)
+        scan_sigma = float(np.median(scan_agg.mad[internal_mask]))
+        if internal_span_cm > 75.0:
+            delta_vals = h_delta[internal_mask]
+            delta_sigma = 1.4826 * float(np.median(np.abs(delta_vals - np.median(delta_vals))))
+        else:
+            delta_sigma = 0.0
+        noise_sigma = max(base_sigma, scan_sigma, pre_delta_sigma, late_delta_sigma, delta_sigma, quiet_noise, 1e-6)
     else:
-        noise_sigma = max(quiet_noise, 1e-6)
+        noise_sigma = max(pre_delta_sigma, late_delta_sigma, quiet_noise, 1e-6)
 
     detection_threshold = max(
         det_cfg.threshold_noise_sigma * noise_sigma,
@@ -671,12 +712,38 @@ def analyze_scan(
             validated_fault_classes=list(det_cfg.validated_fault_classes),
         )
 
-    # Far-end-only differential change: reject as internal obstruction, annotate explicitly
+    # Always measure far-end shadowing on valid scans so far-end obstructions are never silently labeled Clear
+    far_shadowing = compute_far_end_shadowing(
+        h_base=h_base,
+        h_scan=h_scan,
+        distance_cm=distance_cm,
+        geometry=geometry,
+        noise_sigma=noise_sigma,
+        direct_peak=direct_peak,
+        use_hilbert=det_cfg.use_hilbert_envelope,
+    )
+    if far_shadowing is not None:
+        quality_metrics["far_end_shadowing_ratio"] = round(far_shadowing, 3)
+
+    # Far-end-only differential change or significant far-end attenuation: reject as internal peak, flag clearly
     if far_end_candidates:
         warnings.append(
             "Far-end-only differential change observed without a credible internal reflection; "
-            "rejected as an internal obstruction (possible far-end disturbance or termination change)."
+            "possible obstruction near the far end or termination change (scan from opposite end to verify)."
         )
+    if far_shadowing is not None and far_shadowing >= 0.20:
+        pct = int(round(far_shadowing * 100.0))
+        warnings.append(
+            f"Far-end open-pipe echo attenuated by ~{pct}% with no confirmed peak inside "
+            f"{near_end_excl_cm:.0f}–{far_end_start_cm:.0f} cm; possible partial obstruction near the far end "
+            "(scan from the opposite pipe end to verify)."
+        )
+        occlusion_note = f"Far-End Attenuation ({pct}%)"
+    elif far_end_candidates:
+        occlusion_note = "Far-End Change Noted"
+    else:
+        occlusion_note = "Clear"
+    quality_metrics["occlusion_severity"] = occlusion_note
 
     return ScanAnalysisResult(
         scan_id=scan_id,
@@ -704,6 +771,6 @@ def analyze_scan(
         quality_metrics=quality_metrics,
         warnings=warnings,
         validated_fault_classes=list(det_cfg.validated_fault_classes),
-        occlusion_severity="Clear",
-        far_end_shadowing_ratio=None,
+        occlusion_severity=occlusion_note,
+        far_end_shadowing_ratio=far_shadowing,
     )

@@ -667,5 +667,50 @@ def test_webaudio_agc_gain_bounds_and_positive_peak_lock() -> None:
     assert res_inv.polarity_reversed
 
 
+def test_short_pipe_partial_obstruction_not_self_masked() -> None:
+    """Verify a partial echo on a 50 cm pipe does not inflate noise_sigma and hide itself."""
+    geom = PipeGeometry(length_cm=50.0, inner_diameter_mm=25.0, temperature_c=25.0)
+    exc = ExcitationConfig.for_geometry(geom, sample_rate_hz=48000, f_start_hz=1000.0, f_end_hz=4800.0, repetitions=5)
+    det_cfg = DetectionConfig.for_geometry(geom)
+    sweep = generate_excitation(exc)
+    sched = build_playback_schedule(sweep, repetitions=exc.repetitions, output_channels=1)
+
+    y_open = synthesize_continuous_recording(
+        sweep, sched, SyntheticPipeScenario(geometry=geom, far_end_amplitude=-0.12, noise_std=0.0008, seed=1101)
+    )
+    # Slim ~9% partial obstruction in middle of 50 cm pipe (comparable to an 8-9 mm pen in 25 mm ID)
+    y_pen = synthesize_continuous_recording(
+        sweep,
+        sched,
+        SyntheticPipeScenario(
+            geometry=geom,
+            far_end_amplitude=-0.11,
+            obstructions=[SyntheticEcho(distance_cm=22.0, amplitude=0.055)],
+            noise_std=0.0008,
+            seed=1102,
+        ),
+    )
+    y_empty2 = synthesize_continuous_recording(
+        sweep, sched, SyntheticPipeScenario(geometry=geom, far_end_amplitude=-0.12, noise_std=0.0008, seed=1103)
+    )
+
+    open_agg, _ = process_sweep_segments(segment_continuous_recording(y_open, sched), sweep, det_cfg)
+    pen_agg, _ = process_sweep_segments(segment_continuous_recording(y_pen, sched), sweep, det_cfg, ref_ir=open_agg.h_median)
+    emp_agg, _ = process_sweep_segments(segment_continuous_recording(y_empty2, sched), sweep, det_cfg, ref_ir=open_agg.h_median)
+
+    res_pen = analyze_scan(
+        scan_id="short_pen", mode="synthetic", scan_agg=pen_agg, h_base=open_agg.h_median,
+        baseline_mad=open_agg.mad, geometry=geom, excitation=exc, det_cfg=det_cfg,
+    )
+    res_emp = analyze_scan(
+        scan_id="short_empty", mode="synthetic", scan_agg=emp_agg, h_base=open_agg.h_median,
+        baseline_mad=open_agg.mad, geometry=geom, excitation=exc, det_cfg=det_cfg,
+    )
+    assert res_pen.dsp_status == "anomaly_detected"
+    assert res_pen.estimated_location_cm is not None and abs(res_pen.estimated_location_cm - 22.0) < 3.0
+    assert res_emp.dsp_status == "no_detectable_anomaly"
+
+
+
 
 

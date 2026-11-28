@@ -458,21 +458,23 @@ def build_interactive_xray_pipe(
     repeatability_spread_cm: float | None = None,
     occlusion_severity: str | None = None,
     detection_threshold: float | None = None,
+    far_end_start_cm: float | None = None,
 ) -> Any:
     """Build an interactive Plotly longitudinal Acoustic X-Ray view of the pipe.
 
-    Masks the near-end dead zone out of the color normalization and scales intensity
-    against the detection threshold so empty or inconclusive pipes never show
-    misleading red hotspots.
+    Masks the near-end dead zone and far-end margin out of internal color normalization
+    and scales intensity against the detection threshold so empty or inconclusive pipes
+    never show misleading red hotspots.
     """
     import plotly.graph_objects as go
 
     excl = min(max(0.0, near_end_exclusion_cm), length_cm)
+    far_start = min(max(excl, float(far_end_start_cm)), length_cm) if far_end_start_cm is not None else length_cm
     mask = (distance_cm >= 0.0) & (distance_cm <= length_cm)
     x_grid = distance_cm[mask] if np.any(mask) else np.linspace(0.0, length_cm, 60)
     env_vals = h_delta_envelope[mask].astype(np.float64) if np.any(mask) else np.zeros_like(x_grid)
 
-    valid_mask = x_grid >= excl
+    valid_mask = (x_grid >= excl) & (x_grid <= far_start)
     norm_env = np.full_like(env_vals, np.nan, dtype=np.float64)
     if dsp_status == "inconclusive":
         # Do not paint unvalidated energy hotspots when capture gates failed
@@ -532,7 +534,26 @@ def build_interactive_xray_pipe(
             font={"size": 10, "color": "#57534E"},
         )
 
-    # Pipe walls (drawn on top of heatmap & dead zone)
+    # Far-end margin mask (clarifies active internal inspection window)
+    if far_start < length_cm - 0.5:
+        fig.add_shape(
+            type="rect",
+            x0=far_start,
+            x1=length_cm,
+            y0=0.0,
+            y1=1.0,
+            fillcolor="#F2F2EE",
+            line={"color": "#D4D4CE", "width": 1},
+        )
+        fig.add_annotation(
+            x=(far_start + length_cm) / 2.0,
+            y=0.5,
+            text="Far-end",
+            showarrow=False,
+            font={"size": 9.5, "color": "#57534E"},
+        )
+
+    # Pipe walls (drawn on top of heatmap & exclusion zones)
     fig.add_shape(
         type="rect",
         x0=0,
@@ -543,21 +564,23 @@ def build_interactive_xray_pipe(
         fillcolor="rgba(0,0,0,0)",
     )
 
+    mid_valid = (excl + far_start) / 2.0
     if dsp_status == "inconclusive":
         fig.add_annotation(
-            x=(excl + length_cm) / 2.0,
+            x=mid_valid,
             y=0.5,
             text="Inconclusive capture — retry scan",
             showarrow=False,
             font={"size": 11, "color": "#B45309"},
         )
     elif dsp_status == "no_detectable_anomaly":
+        is_far_advisory = bool(occlusion_severity and occlusion_severity != "Clear")
         fig.add_annotation(
-            x=(excl + length_cm) / 2.0,
+            x=mid_valid,
             y=0.5,
-            text="Clear inspection zone",
+            text=f"{occlusion_severity} — scan opposite end" if is_far_advisory else "Clear inspection zone",
             showarrow=False,
-            font={"size": 11, "color": "#0F766E"},
+            font={"size": 10.5, "color": "#B45309" if is_far_advisory else "#0F766E"},
         )
     elif dsp_status == "anomaly_detected" and estimated_location_cm is not None:
         spread = repeatability_spread_cm or 0.0

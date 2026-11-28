@@ -555,10 +555,21 @@ def _render_results() -> None:
         return
 
     # Authoritative DSP Result Banner
+    far_advisory = (
+        result.dsp_status == "no_detectable_anomaly"
+        and (
+            (result.far_end_shadowing_ratio is not None and result.far_end_shadowing_ratio >= 0.20)
+            or any(c.region == "far_end_region" for c in result.candidate_peaks)
+        )
+    )
     if result.dsp_status == "anomaly_detected" and result.estimated_location_cm is not None:
         banner_cls = "detected"
         title = "Possible Obstruction Detected"
         value_txt = f"{result.estimated_location_cm:.1f} cm"
+    elif far_advisory:
+        banner_cls = "inconclusive"
+        title = "No Internal Peak — Far-End Attenuation Noted"
+        value_txt = "CHECK FAR END"
     elif result.dsp_status == "no_detectable_anomaly":
         banner_cls = "clear"
         title = "No Detectable Internal Anomaly"
@@ -630,6 +641,7 @@ def _render_results() -> None:
                 repeatability_spread_cm=result.repeatability_spread_cm,
                 occlusion_severity=result.occlusion_severity,
                 detection_threshold=result.detection_threshold,
+                far_end_start_cm=result.far_end_start_cm,
             )
             st.plotly_chart(xray_fig, width="stretch", config={"displayModeBar": False})
         elif plots and plots.get("pipe_schematic") and plots["pipe_schematic"].is_file():
