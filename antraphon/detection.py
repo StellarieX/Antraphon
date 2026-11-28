@@ -774,3 +774,192 @@ def analyze_scan(
         occlusion_severity=occlusion_note,
         far_end_shadowing_ratio=far_shadowing,
     )
+
+
+@dataclass
+class BidirectionalFusionResult:
+    """Unified End-A coordinate fusion of two opposite-end scans (End A and End B)."""
+
+    length_cm: float
+    x_grid_cm: np.ndarray
+    norm_a: np.ndarray
+    norm_b_flipped: np.ndarray
+    fused_norm: np.ndarray
+    valid_a_mask: np.ndarray
+    valid_b_mask: np.ndarray
+    fusion_verdict: Literal[
+        "cross_verified_single",
+        "dual_obstruction_or_span",
+        "single_end_confirmed",
+        "far_end_advisory",
+        "clear_both_ends",
+        "inconclusive",
+    ]
+    fused_locations_cm: list[float]
+    loc_a_cm: float | None
+    loc_b_in_a_cm: float | None
+    agreement_delta_cm: float | None
+    single_end_coverage_pct: float
+    dual_end_direct_coverage_pct: float
+    cross_verified_overlap_pct: float
+    shadowing_a: float | None
+    shadowing_b: float | None
+    summary: str
+
+
+def fuse_bidirectional_scans(
+    scan_a: dict[str, Any],
+    scan_b: dict[str, Any],
+) -> BidirectionalFusionResult:
+    """Fuse an End-A scan and an opposite-end End-B scan into unified End-A coordinates.
+
+    Normalizes each scan's differential envelope by its own detection threshold so scans
+    with different microphone gains or noise floors combine cleanly. Flips End B via
+    ``x_A = L - x_B`` so obstructions inside End A's dead zone or far-end margin are
+    directly imaged from End B, and mid-pipe obstructions are cross-verified from both sides.
+    """
+    length_cm = float(scan_a["length_cm"])
+    length_b = float(scan_b["length_cm"])
+    if abs(length_cm - length_b) > 2.0:
+        raise ValueError(
+            f"Cannot fuse scans with mismatched pipe lengths ({length_cm:.1f} cm vs {length_b:.1f} cm)."
+        )
+
+    x_grid = np.linspace(0.0, length_cm, 251)
+
+    dist_a = np.asarray(scan_a["distance_cm"], dtype=np.float64)
+    env_a = np.asarray(scan_a["h_delta_envelope"], dtype=np.float64)
+    thr_a = max(float(scan_a["detection_threshold"]), 1e-9)
+    near_a = float(scan_a.get("near_end_exclusion_cm", 9.0))
+    far_a = float(scan_a.get("far_end_start_cm", max(near_a + 1.0, length_cm - 6.8)))
+    status_a = str(scan_a.get("dsp_status", "inconclusive"))
+
+    dist_b = np.asarray(scan_b["distance_cm"], dtype=np.float64)
+    env_b = np.asarray(scan_b["h_delta_envelope"], dtype=np.float64)
+    thr_b = max(float(scan_b["detection_threshold"]), 1e-9)
+    near_b = float(scan_b.get("near_end_exclusion_cm", 9.0))
+    far_b = float(scan_b.get("far_end_start_cm", max(near_b + 1.0, length_cm - 6.8)))
+    status_b = str(scan_b.get("dsp_status", "inconclusive"))
+
+    norm_a = np.interp(x_grid, dist_a, env_a / thr_a, left=0.0, right=0.0)
+    x_b_in_a = length_cm - dist_b
+    order_b = np.argsort(x_b_in_a)
+    norm_b_flipped = np.interp(x_grid, x_b_in_a[order_b], (env_b / thr_b)[order_b], left=0.0, right=0.0)
+
+    valid_a = (x_grid >= near_a) & (x_grid <= far_a) if status_a != "inconclusive" else np.zeros_like(x_grid, dtype=bool)
+    valid_b = (
+        (x_grid >= (length_cm - far_b)) & (x_grid <= (length_cm - near_b))
+        if status_b != "inconclusive"
+        else np.zeros_like(x_grid, dtype=bool)
+    )
+
+    fused_norm = np.full_like(x_grid, np.nan, dtype=np.float64)
+    both = valid_a & valid_b
+    only_a = valid_a & (~valid_b)
+    only_b = valid_b & (~valid_a)
+    fused_norm[both] = np.maximum(norm_a[both], norm_b_flipped[both])
+    fused_norm[only_a] = norm_a[only_a]
+    fused_norm[only_b] = norm_b_flipped[only_b]
+
+    loc_a_raw = scan_a.get("estimated_location_cm")
+    loc_b_raw = scan_b.get("estimated_location_cm")
+    loc_a = float(loc_a_raw) if (status_a == "anomaly_detected" and loc_a_raw is not None) else None
+    loc_b_in_a = (
+        round(length_cm - float(loc_b_raw), 2)
+        if (status_b == "anomaly_detected" and loc_b_raw is not None)
+        else None
+    )
+
+    shadow_a = scan_a.get("far_end_shadowing_ratio")
+    shadow_b = scan_b.get("far_end_shadowing_ratio")
+    res_max = max(float(scan_a.get("nominal_resolution_cm", 4.5)), float(scan_b.get("nominal_resolution_cm", 4.5)))
+
+    single_cov = 100.0 * max(0.0, far_a - near_a) / max(length_cm, 1e-6)
+    dual_cov = 100.0 * float(np.mean(valid_a | valid_b))
+    overlap_cov = 100.0 * float(np.mean(both))
+
+    agreement_delta: float | None = None
+    fused_locs: list[float] = []
+    if status_a == "inconclusive" and status_b == "inconclusive":
+        verdict: Literal[
+            "cross_verified_single",
+            "dual_obstruction_or_span",
+            "single_end_confirmed",
+            "far_end_advisory",
+            "clear_both_ends",
+            "inconclusive",
+        ] = "inconclusive"
+        summary = "Both End A and End B scans were inconclusive; re-acquire with stable coupling."
+    elif loc_a is not None and loc_b_in_a is not None:
+        agreement_delta = round(abs(loc_a - loc_b_in_a), 2)
+        match_tol = max(2.2 * res_max, 8.0)
+        if agreement_delta <= match_tol:
+            fused_x = round(0.5 * (loc_a + loc_b_in_a), 2)
+            fused_locs = [fused_x]
+            verdict = "cross_verified_single"
+            summary = (
+                f"Cross-verified from both ends: End A located {loc_a:.1f} cm and flipped End B "
+                f"located {loc_b_in_a:.1f} cm (Δ = {agreement_delta:.1f} cm) → fused position {fused_x:.1f} cm."
+            )
+        else:
+            lo_x, hi_x = sorted([round(loc_a, 2), round(loc_b_in_a, 2)])
+            fused_locs = [lo_x, hi_x]
+            verdict = "dual_obstruction_or_span"
+            summary = (
+                f"End A detected a leading reflection at {loc_a:.1f} cm and flipped End B detected "
+                f"a reflection at {loc_b_in_a:.1f} cm — consistent with an extended object spanning "
+                f"~{lo_x:.1f}–{hi_x:.1f} cm or two distinct obstructions."
+            )
+    elif loc_a is not None or loc_b_in_a is not None:
+        chosen = round(loc_a if loc_a is not None else float(loc_b_in_a), 2)
+        fused_locs = [chosen]
+        verdict = "single_end_confirmed"
+        if loc_a is not None:
+            extra = (
+                f" (corroborated by {int(round(shadow_b * 100))}% far-end shadowing from End B)"
+                if (shadow_b is not None and shadow_b >= 0.20)
+                else ""
+            )
+            summary = f"Confirmed from End A at {chosen:.1f} cm{extra}."
+        else:
+            extra = (
+                f" (corroborated by {int(round(shadow_a * 100))}% far-end shadowing from End A)"
+                if (shadow_a is not None and shadow_a >= 0.20)
+                else ""
+            )
+            summary = f"Confirmed from End B at {chosen:.1f} cm (End-A coordinates){extra}."
+    elif (shadow_a is not None and shadow_a >= 0.20) or (shadow_b is not None and shadow_b >= 0.20):
+        verdict = "far_end_advisory"
+        parts = []
+        if shadow_a is not None and shadow_a >= 0.20:
+            parts.append(f"End A saw {int(round(shadow_a * 100))}% attenuation near End B")
+        if shadow_b is not None and shadow_b >= 0.20:
+            parts.append(f"End B saw {int(round(shadow_b * 100))}% attenuation near End A")
+        summary = "No sharp internal peak in either scan, but far-end attenuation noted: " + "; ".join(parts) + "."
+    else:
+        verdict = "clear_both_ends"
+        summary = (
+            f"Both End A and End B scans are clear across the full pipe "
+            f"({dual_cov:.0f}% direct internal coverage, {overlap_cov:.0f}% dual-angle overlap)."
+        )
+
+    return BidirectionalFusionResult(
+        length_cm=length_cm,
+        x_grid_cm=x_grid,
+        norm_a=norm_a,
+        norm_b_flipped=norm_b_flipped,
+        fused_norm=fused_norm,
+        valid_a_mask=valid_a,
+        valid_b_mask=valid_b,
+        fusion_verdict=verdict,
+        fused_locations_cm=fused_locs,
+        loc_a_cm=loc_a,
+        loc_b_in_a_cm=loc_b_in_a,
+        agreement_delta_cm=agreement_delta,
+        single_end_coverage_pct=round(single_cov, 1),
+        dual_end_direct_coverage_pct=round(dual_cov, 1),
+        cross_verified_overlap_pct=round(overlap_cov, 1),
+        shadowing_a=shadow_a,
+        shadowing_b=shadow_b,
+        summary=summary,
+    )

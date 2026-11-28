@@ -30,7 +30,7 @@ from antraphon.calibration import (
     validate_calibration_compatibility,
 )
 from antraphon.config import DetectionConfig, ExcitationConfig, PipeGeometry
-from antraphon.detection import ScanAnalysisResult, analyze_scan
+from antraphon.detection import ScanAnalysisResult, analyze_scan, fuse_bidirectional_scans
 from antraphon.diagnostics import (
     build_ai_measurement_packet,
     get_ai_runtime_status,
@@ -44,6 +44,7 @@ from antraphon.excitation import (
     segment_continuous_recording,
 )
 from antraphon.plots import (
+    build_bidirectional_fusion_plot,
     build_interactive_reflectogram,
     build_interactive_xray_pipe,
     build_multi_scan_comparison,
@@ -651,6 +652,7 @@ def _render_results() -> None:
             [
                 "Interactive Reflectogram",
                 "3-Panel Diagnostic Sheet",
+                "Dual-End Fusion",
                 "Multi-Scan Comparison",
                 "Peaks & Quality",
             ]
@@ -675,6 +677,90 @@ def _render_results() -> None:
             else:
                 st.caption("Composite diagnostic sheet unavailable for this scan.")
         with v_tabs[2]:
+            st.caption(
+                "Fuse a scan taken from **End A (0 → L)** with an opposite-end scan from **End B (flipped to L − x)** "
+                "to extend coverage across near/far exclusion margins, cross-verify mid-pipe distance, or resolve two obstructions."
+            )
+            scans_root = RUNS_DIR / "scans"
+            fusable = (
+                sorted(
+                    [
+                        p
+                        for p in scans_root.iterdir()
+                        if p.is_dir() and (p / "curves.npz").is_file() and (p / "ai_packet.json").is_file()
+                    ],
+                    reverse=True,
+                )
+                if scans_root.is_dir()
+                else []
+            )
+            if len(fusable) >= 2:
+                fc1, fc2 = st.columns(2)
+                with fc1:
+                    dir_a = st.selectbox(
+                        "End A Scan (0 → L)",
+                        fusable,
+                        index=min(1, len(fusable) - 1),
+                        format_func=lambda p: p.name,
+                        key="fusion_dir_a",
+                    )
+                with fc2:
+                    dir_b = st.selectbox(
+                        "End B Scan (Opposite End, flipped L − x)",
+                        fusable,
+                        index=0,
+                        format_func=lambda p: p.name,
+                        key="fusion_dir_b",
+                    )
+                if dir_a is not None and dir_b is not None:
+                    try:
+                        def _load_fusion_item(d_path: Path) -> dict[str, Any]:
+                            cv = load_scan_curves(d_path)
+                            pkt = json.loads((d_path / "ai_packet.json").read_text(encoding="utf-8"))
+                            assert cv is not None
+                            length_val = float(pkt["pipe"]["length_cm"])
+                            res_cm = float(pkt.get("nominal_resolution_cm", 4.5))
+                            near_ex = float(cv.get("near_end_exclusion_cm", 9.0))
+                            far_st = length_val - max(6.0, 1.5 * res_cm)
+                            return {
+                                "distance_cm": cv["distance_cm"],
+                                "h_delta_envelope": cv["h_delta_envelope"],
+                                "detection_threshold": float(cv["detection_threshold"]),
+                                "near_end_exclusion_cm": near_ex,
+                                "far_end_start_cm": far_st,
+                                "length_cm": length_val,
+                                "estimated_location_cm": pkt.get("estimated_location_cm"),
+                                "dsp_status": pkt.get("dsp_status", "inconclusive"),
+                                "far_end_shadowing_ratio": pkt.get("far_end_shadowing_ratio"),
+                                "nominal_resolution_cm": res_cm,
+                            }
+
+                        fusion = fuse_bidirectional_scans(_load_fusion_item(dir_a), _load_fusion_item(dir_b))
+                        m1, m2, m3, m4 = st.columns(4)
+                        loc_disp = (
+                            ", ".join(f"{x:.1f} cm" for x in fusion.fused_locations_cm)
+                            if fusion.fused_locations_cm
+                            else "None"
+                        )
+                        m1.metric("Fused Location(s)", loc_disp)
+                        m2.metric(
+                            "Cross-Check Δ",
+                            f"{fusion.agreement_delta_cm:.1f} cm" if fusion.agreement_delta_cm is not None else "—",
+                        )
+                        m3.metric("Direct Coverage", f"{fusion.dual_end_direct_coverage_pct:.0f}%")
+                        m4.metric("Dual-Angle Overlap", f"{fusion.cross_verified_overlap_pct:.0f}%")
+                        st.info(fusion.summary)
+                        fusion_fig = build_bidirectional_fusion_plot(
+                            fusion,
+                            label_a=f"End A ({dir_a.name[-6:]})",
+                            label_b=f"End B flipped ({dir_b.name[-6:]})",
+                        )
+                        st.plotly_chart(fusion_fig, width="stretch", config={"displayModeBar": False})
+                    except Exception as exc:
+                        st.warning(f"Cannot fuse selected scans: {exc}")
+            else:
+                st.caption("Run scans from End A and End B (at least two saved scans) to compute Dual-End Acoustic Fusion.")
+        with v_tabs[3]:
             scans_root = RUNS_DIR / "scans"
             comparable = (
                 sorted(
@@ -712,7 +798,7 @@ def _render_results() -> None:
                         st.plotly_chart(cmp_fig, width="stretch", config={"displayModeBar": False})
             else:
                 st.caption("Run at least two scans to overlay and compare acoustic signatures over time.")
-        with v_tabs[3]:
+        with v_tabs[4]:
             if result.candidate_peaks:
                 st.dataframe(
                     [

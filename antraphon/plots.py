@@ -773,3 +773,87 @@ def build_multi_scan_comparison(
         legend={"orientation": "h", "yanchor": "bottom", "y": 1.01, "xanchor": "right", "x": 1.0},
     )
     return fig
+
+
+def build_bidirectional_fusion_plot(
+    fusion: Any,
+    label_a: str = "End A (0 → L)",
+    label_b: str = "End B flipped (L − x)",
+) -> Any:
+    """Plot threshold-normalized End-A, flipped End-B, and fused Dual-End acoustic profiles."""
+    import plotly.graph_objects as go
+
+    x = np.asarray(fusion.x_grid_cm, dtype=np.float64)
+    va = np.asarray(fusion.valid_a_mask, dtype=bool)
+    vb = np.asarray(fusion.valid_b_mask, dtype=bool)
+    ya = np.where(va, fusion.norm_a, np.nan)
+    yb = np.where(vb, fusion.norm_b_flipped, np.nan)
+    yf = np.asarray(fusion.fused_norm, dtype=np.float64)
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=x,
+            y=ya,
+            mode="lines",
+            name=label_a,
+            line={"color": "#2563EB", "width": 1.6, "dash": "dot"},
+            hovertemplate="End A<br>x=%{x:.1f} cm<br>%{y:.2f}× threshold<extra></extra>",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=x,
+            y=yb,
+            mode="lines",
+            name=label_b,
+            line={"color": "#0F766E", "width": 1.6, "dash": "dash"},
+            hovertemplate="End B (flipped)<br>x=%{x:.1f} cm<br>%{y:.2f}× threshold<extra></extra>",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=x,
+            y=yf,
+            mode="lines",
+            name="Fused dual-end max",
+            line={"color": "#B91C1C", "width": 2.4},
+            hovertemplate="Fused<br>x=%{x:.1f} cm<br>%{y:.2f}× threshold<extra></extra>",
+        )
+    )
+    fig.add_hline(
+        y=1.0,
+        line_dash="dash",
+        line_color="#B45309",
+        line_width=1.2,
+        annotation_text="Detection threshold (1.0×)",
+        annotation_position="top right",
+        annotation_font={"size": 10, "color": "#B45309"},
+    )
+    for loc_cm in fusion.fused_locations_cm:
+        fig.add_vline(
+            x=loc_cm,
+            line_color="#B91C1C",
+            line_width=1.8,
+            annotation_text=f" {loc_cm:.1f} cm",
+            annotation_position="top left",
+            annotation_font={"size": 10.5, "color": "#B91C1C"},
+        )
+
+    finite_vals = yf[np.isfinite(yf)]
+    y_top = max(float(np.max(finite_vals)) * 1.22 if len(finite_vals) else 1.5, 1.5)
+    fig.update_layout(
+        title={
+            "text": f"Dual-End Acoustic Fusion Profile (End-A frame: 0 – {fusion.length_cm:.0f} cm)",
+            "font": {"size": 13, "color": "#111111"},
+            "x": 0.01,
+        },
+        height=320,
+        margin={"l": 48, "r": 20, "t": 38, "b": 40},
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#FAFAFA",
+        xaxis={"title": "Distance from End A (cm)", "range": [0.0, fusion.length_cm], "gridcolor": "#ECECE8"},
+        yaxis={"title": "Normalized echo (× threshold)", "range": [0.0, y_top], "gridcolor": "#ECECE8"},
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.01, "xanchor": "right", "x": 1.0},
+    )
+    return fig

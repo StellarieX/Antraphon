@@ -324,6 +324,7 @@ def _build_phone_html() -> str:
 
   <button id="btnCal" onclick="runCapture('calibrate')">1. Calibrate Empty Pipe (Fast 2s)</button>
   <button id="btnScan" class="primary" onclick="runCapture('scan')" disabled>2. Scan Pipe (Fast 2s)</button>
+  <button id="btnCouple" class="subtle" onclick="runCapture('coupling-check')">Check Coupling Quality (1s SNR &amp; Peak)</button>
 
   <div class="status" id="statusBox">
     <span class="dot" id="statusDot"></span>
@@ -331,7 +332,7 @@ def _build_phone_html() -> str:
   </div>
 
   <details style="margin-top: 12px;">
-    <summary>Advanced Settings, Coupling Check &amp; Cap Anchor</summary>
+    <summary>Advanced Settings &amp; Rigid Cap Anchor</summary>
     <div class="row" style="margin-top: 10px;">
       <div>
         <label for="tempC">Room Temp (°C)</label>
@@ -362,7 +363,6 @@ def _build_phone_html() -> str:
         <input id="ampDbfs" type="number" step="1" value="-10" min="-24" max="-4" />
       </div>
     </div>
-    <button id="btnCouple" class="subtle" onclick="runCapture('coupling-check')">Check Acoustic Coupling (1s SNR &amp; Peak)</button>
     <button id="btnCap" class="subtle" onclick="runCapture('calibrate-cap')" disabled>Attach Far-End Rigid Cap Anchor (recommended)</button>
     <button id="btnPing" class="subtle" onclick="playTestTone()">Play 1s Speaker Check Tone</button>
   </details>
@@ -580,11 +580,18 @@ function renderScanResult(data) {{
   card.style.display = 'block';
 
   const banner = document.getElementById('resBanner');
+  const shadow = m.far_end_shadowing_ratio;
+  const hasFarCand = (m.candidate_peaks || []).some(c => c.region === 'far_end_region');
+  const farAdvisory = m.dsp_status === 'no_detectable_anomaly' && ((shadow !== null && shadow >= 0.20) || hasFarCand);
   let cls = 'inconclusive', title = 'Inconclusive Scan', val = 'RETRY';
   if (m.dsp_status === 'anomaly_detected' && m.estimated_location_cm !== null) {{
     cls = 'detected';
     title = 'Obstruction Detected';
     val = m.estimated_location_cm.toFixed(1) + ' cm';
+  }} else if (farAdvisory) {{
+    cls = 'inconclusive';
+    title = 'No Internal Peak — Far-End Attenuation';
+    val = 'CHECK FAR END';
   }} else if (m.dsp_status === 'no_detectable_anomaly') {{
     cls = 'clear';
     title = 'No Detectable Anomaly';

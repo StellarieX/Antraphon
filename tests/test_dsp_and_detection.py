@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from antraphon.config import DetectionConfig, ExcitationConfig, PipeGeometry, speed_of_sound_m_s
-from antraphon.detection import analyze_scan, time_to_range_m
+from antraphon.detection import analyze_scan, fuse_bidirectional_scans, time_to_range_m
 from antraphon.dsp import (
     align_and_scale_sweep,
     compute_direct_window_slice,
@@ -709,6 +709,51 @@ def test_short_pipe_partial_obstruction_not_self_masked() -> None:
     assert res_pen.dsp_status == "anomaly_detected"
     assert res_pen.estimated_location_cm is not None and abs(res_pen.estimated_location_cm - 22.0) < 3.0
     assert res_emp.dsp_status == "no_detectable_anomaly"
+
+
+def test_bidirectional_fusion_cross_verifies_and_recovers_far_end() -> None:
+    """Verify Dual-End Fusion cross-verifies mid-pipe peaks and resolves near-exit obstructions."""
+    x = np.linspace(0.0, 50.0, 201)
+    # Case 1: Single mid-pipe blockage at 22 cm from End A (28 cm from End B)
+    env_a = 0.0005 + 0.006 * np.exp(-0.5 * ((x - 22.0) / 2.0) ** 2)
+    env_b = 0.0005 + 0.006 * np.exp(-0.5 * ((x - 28.4) / 2.0) ** 2)
+    scan_a = {
+        "distance_cm": x, "h_delta_envelope": env_a, "detection_threshold": 0.002,
+        "near_end_exclusion_cm": 9.0, "far_end_start_cm": 43.2, "length_cm": 50.0,
+        "estimated_location_cm": 22.0, "dsp_status": "anomaly_detected",
+        "far_end_shadowing_ratio": 0.2, "nominal_resolution_cm": 4.5,
+    }
+    scan_b = {
+        "distance_cm": x, "h_delta_envelope": env_b, "detection_threshold": 0.002,
+        "near_end_exclusion_cm": 9.0, "far_end_start_cm": 43.2, "length_cm": 50.0,
+        "estimated_location_cm": 28.4, "dsp_status": "anomaly_detected",
+        "far_end_shadowing_ratio": 0.2, "nominal_resolution_cm": 4.5,
+    }
+    fused = fuse_bidirectional_scans(scan_a, scan_b)
+    assert fused.fusion_verdict == "cross_verified_single"
+    assert fused.agreement_delta_cm is not None and fused.agreement_delta_cm < 1.0
+    assert abs(fused.fused_locations_cm[0] - 21.8) < 0.5
+    assert fused.dual_end_direct_coverage_pct > fused.single_end_coverage_pct
+
+    # Case 2: Obstruction at 40 cm from End A (10 cm from End B): End A sees 37% shadowing, End B pinpoints 10 cm
+    scan_a_far = {
+        **scan_a,
+        "h_delta_envelope": np.full_like(x, 0.0005),
+        "estimated_location_cm": None,
+        "dsp_status": "no_detectable_anomaly",
+        "far_end_shadowing_ratio": 0.37,
+    }
+    scan_b_near = {
+        **scan_b,
+        "h_delta_envelope": 0.0005 + 0.007 * np.exp(-0.5 * ((x - 10.2) / 2.0) ** 2),
+        "estimated_location_cm": 10.2,
+        "dsp_status": "anomaly_detected",
+    }
+    fused_far = fuse_bidirectional_scans(scan_a_far, scan_b_near)
+    assert fused_far.fusion_verdict == "single_end_confirmed"
+    assert abs(fused_far.fused_locations_cm[0] - 39.8) < 0.5
+    assert "37%" in fused_far.summary
+
 
 
 
