@@ -120,6 +120,55 @@ class ExcitationConfig:
     def effective_bandwidth_hz(self) -> float:
         return max(1.0, self.f_end_hz - self.f_start_hz)
 
+    @classmethod
+    def for_geometry(
+        cls,
+        geometry: PipeGeometry,
+        sample_rate_hz: int = 48000,
+        method: Literal["ess", "linear_chirp"] = "ess",
+        f_start_hz: float | None = None,
+        f_end_hz: float | None = None,
+        repetitions: int = 5,
+        amplitude_dbfs: float = -12.0,
+    ) -> ExcitationConfig:
+        """Choose sweep duration, quiet gap, and upper band tailored to pipe geometry.
+
+        For short pipes (L <= 75 cm, round-trip time < 4.5 ms), uses fast 0.30 s sweeps
+        with 0.15 s quiet gaps (~2.2 s total capture for 5 reps) to minimize hand tremor
+        and OS adaptive gain clamping while maintaining >30x echo tail clearance.
+        """
+        safe_f_end = min(8000.0, 0.80 * geometry.first_mode_cutoff_hz, 0.42 * sample_rate_hz)
+        chosen_end = float(f_end_hz) if f_end_hz is not None else round(max(3000.0, safe_f_end), -2)
+        chosen_start = float(f_start_hz) if f_start_hz is not None else 1000.0
+
+        if geometry.length_cm <= 75.0:
+            return cls(
+                method=method,
+                sample_rate_hz=sample_rate_hz,
+                f_start_hz=chosen_start,
+                f_end_hz=chosen_end,
+                duration_s=0.30,
+                fade_ms=10.0,
+                pre_roll_s=0.12,
+                post_roll_s=0.20,
+                gap_s=0.15,
+                repetitions=repetitions,
+                amplitude_dbfs=amplitude_dbfs,
+            )
+        return cls(
+            method=method,
+            sample_rate_hz=sample_rate_hz,
+            f_start_hz=chosen_start,
+            f_end_hz=chosen_end,
+            duration_s=0.80,
+            fade_ms=15.0,
+            pre_roll_s=0.22,
+            post_roll_s=0.40,
+            gap_s=0.40,
+            repetitions=repetitions,
+            amplitude_dbfs=amplitude_dbfs,
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 

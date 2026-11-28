@@ -547,3 +547,91 @@ def test_short_50cm_20mm_pipe_localization(obs_cm: float) -> None:
     assert res.estimated_location_cm is not None and abs(res.estimated_location_cm - obs_cm) < 2.0
 
 
+def test_fast_short_pipe_excitation_config() -> None:
+    """Verify ExcitationConfig.for_geometry selects fast ~2.2 s capture for short <=75 cm pipes."""
+    short_geom = PipeGeometry(length_cm=50.0, inner_diameter_mm=20.0, temperature_c=25.0)
+    exc_short = ExcitationConfig.for_geometry(short_geom, sample_rate_hz=48000, repetitions=5)
+    assert exc_short.duration_s == pytest.approx(0.30)
+    assert exc_short.gap_s == pytest.approx(0.15)
+    assert exc_short.f_end_hz <= 8000.0
+    sweep = generate_excitation(exc_short)
+    sched = build_playback_schedule(sweep, repetitions=5)
+    total_s = len(sched.mono_reference) / exc_short.sample_rate_hz
+    assert total_s < 2.6
+
+    long_geom = PipeGeometry(length_cm=150.0, inner_diameter_mm=25.0, temperature_c=25.0)
+    exc_long = ExcitationConfig.for_geometry(long_geom, sample_rate_hz=48000, repetitions=5)
+    assert exc_long.duration_s == pytest.approx(0.80)
+
+
+def test_occlusion_severity_full_vs_partial_blockage_and_clear() -> None:
+    """Verify dual-feature occlusion severity distinguishes full blockage, partial obstruction, and clear pipe."""
+    geom = PipeGeometry(length_cm=50.0, inner_diameter_mm=20.0, standoff_cm=0.0, temperature_c=25.0)
+    exc = ExcitationConfig.for_geometry(geom, sample_rate_hz=48000, f_start_hz=1000.0, f_end_hz=8000.0, repetitions=5)
+    det_cfg = DetectionConfig.for_geometry(geom)
+    sweep = generate_excitation(exc)
+    sched = build_playback_schedule(sweep, repetitions=5)
+
+    y_open = synthesize_continuous_recording(
+        sweep, sched, SyntheticPipeScenario(geometry=geom, far_end_amplitude=-0.12, noise_std=0.001, seed=1001)
+    )
+    y_cap = synthesize_continuous_recording(
+        sweep, sched, SyntheticPipeScenario(geometry=geom, far_end_amplitude=+0.22, noise_std=0.001, seed=1002)
+    )
+    # Full rigid blockage: strong reflection AND strong far-end shadowing (-0.12 -> -0.01)
+    y_full = synthesize_continuous_recording(
+        sweep,
+        sched,
+        SyntheticPipeScenario(
+            geometry=geom,
+            far_end_amplitude=-0.01,
+            obstructions=[SyntheticEcho(distance_cm=25.0, amplitude=0.20)],
+            noise_std=0.001,
+            seed=1003,
+        ),
+    )
+    # Partial minor obstruction: modest reflection AND far-end echo largely survives (-0.12 -> -0.10)
+    y_partial = synthesize_continuous_recording(
+        sweep,
+        sched,
+        SyntheticPipeScenario(
+            geometry=geom,
+            far_end_amplitude=-0.10,
+            obstructions=[SyntheticEcho(distance_cm=25.0, amplitude=0.045)],
+            noise_std=0.001,
+            seed=1004,
+        ),
+    )
+
+    open_agg, _ = process_sweep_segments(segment_continuous_recording(y_open, sched), sweep, det_cfg)
+    cap_agg, _ = process_sweep_segments(segment_continuous_recording(y_cap, sched), sweep, det_cfg, ref_ir=open_agg.h_median)
+    full_agg, _ = process_sweep_segments(segment_continuous_recording(y_full, sched), sweep, det_cfg, ref_ir=open_agg.h_median)
+    part_agg, _ = process_sweep_segments(segment_continuous_recording(y_partial, sched), sweep, det_cfg, ref_ir=open_agg.h_median)
+
+    far_mask = (open_agg.time_s > 0.002) & (open_agg.time_s < 0.0045)
+    idx_far = np.flatnonzero(far_mask)
+    cap_diff = np.abs(cap_agg.h_median - open_agg.h_median)
+    best_far = int(idx_far[np.argmax(cap_diff[idx_far])])
+    t_cap = float(open_agg.time_s[best_far])
+    cap_peak = float(cap_diff[best_far])
+
+    res_full = analyze_scan(
+        scan_id="occ_full", mode="synthetic", scan_agg=full_agg, h_base=open_agg.h_median,
+        baseline_mad=open_agg.mad, geometry=geom, excitation=exc, det_cfg=det_cfg,
+        t_cap_s=t_cap, cap_reference_valid=True, cap_peak_amplitude=cap_peak,
+    )
+    res_part = analyze_scan(
+        scan_id="occ_part", mode="synthetic", scan_agg=part_agg, h_base=open_agg.h_median,
+        baseline_mad=open_agg.mad, geometry=geom, excitation=exc, det_cfg=det_cfg,
+        t_cap_s=t_cap, cap_reference_valid=True, cap_peak_amplitude=cap_peak,
+    )
+    assert res_full.dsp_status == "anomaly_detected"
+    assert res_full.occlusion_severity == "High (Substantial Blockage)"
+    assert res_full.far_end_shadowing_ratio is not None and res_full.far_end_shadowing_ratio > 0.65
+
+    assert res_part.dsp_status == "anomaly_detected"
+    assert res_part.occlusion_severity in ("Low (Minor Discontinuity)", "Moderate (Partial)")
+    assert res_part.far_end_shadowing_ratio is not None and res_part.far_end_shadowing_ratio < 0.35
+
+
+

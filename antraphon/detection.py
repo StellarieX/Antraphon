@@ -72,6 +72,8 @@ class ScanAnalysisResult:
     quality_metrics: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     validated_fault_classes: list[str] = field(default_factory=list)
+    occlusion_severity: str | None = None
+    far_end_shadowing_ratio: float | None = None
 
     def to_summary_dict(
         self, geometry: PipeGeometry, excitation: ExcitationConfig
@@ -101,6 +103,12 @@ class ScanAnalysisResult:
             "repeatability_spread_cm": (
                 round(self.repeatability_spread_cm, 2)
                 if self.repeatability_spread_cm is not None
+                else None
+            ),
+            "occlusion_severity": self.occlusion_severity,
+            "far_end_shadowing_ratio": (
+                round(self.far_end_shadowing_ratio, 3)
+                if self.far_end_shadowing_ratio is not None
                 else None
             ),
             "quality_metrics": self.quality_metrics,
@@ -172,6 +180,58 @@ def annotate_reverberation_multiples(
             cand.reverberation_note = (
                 "Tentative multiple match: " + "; ".join(matches) + "."
             )
+
+
+def estimate_occlusion_severity(
+    primary: CandidatePeak,
+    h_base: np.ndarray,
+    h_scan: np.ndarray,
+    distance_cm: np.ndarray,
+    geometry: PipeGeometry,
+    noise_sigma: float,
+    direct_peak: float,
+    use_hilbert: bool = True,
+) -> tuple[str, float | None]:
+    """Compute an empirical dual-feature acoustic occlusion indicator.
+
+    Combines (1) reflection amplitude relative to cap reference or direct blast, and
+    (2) far-end open-pipe echo attenuation (shadowing) when the baseline far-end
+    echo is clearly above the noise floor.
+
+    Returns ``(severity_label, far_end_shadowing_ratio)``. This is an empirical acoustic
+    indicator, not a certified geometric cross-sectional blockage measurement.
+    """
+    far_half_cm = max(5.0, 0.08 * geometry.length_cm)
+    far_mask = np.abs(distance_cm - geometry.length_cm) <= far_half_cm
+    shadowing: float | None = None
+    if np.any(far_mask):
+        base_far_env = float(np.max(compute_envelope(h_base[far_mask], use_hilbert=use_hilbert)))
+        scan_far_env = float(np.max(compute_envelope(h_scan[far_mask], use_hilbert=use_hilbert)))
+        if base_far_env >= max(3.5 * noise_sigma, 0.015 * max(direct_peak, 1e-6)):
+            shadowing = float(np.clip(1.0 - (scan_far_env / base_far_env), 0.0, 1.0))
+
+    if primary.cap_normalized_amplitude_index is not None:
+        refl_index = float(primary.cap_normalized_amplitude_index)
+    else:
+        # Normalize relative to a typical strong rigid-reflection-to-direct ratio (~0.25)
+        refl_index = float(primary.envelope_amplitude / max(0.25 * direct_peak, 1e-6))
+
+    if shadowing is not None:
+        if shadowing >= 0.65 or (refl_index >= 0.55 and shadowing >= 0.40):
+            label = "High (Substantial Blockage)"
+        elif shadowing >= 0.25 or refl_index >= 0.25:
+            label = "Moderate (Partial)"
+        else:
+            label = "Low (Minor Discontinuity)"
+    else:
+        if refl_index >= 0.55:
+            label = "High (Substantial Blockage)"
+        elif refl_index >= 0.22:
+            label = "Moderate (Partial)"
+        else:
+            label = "Low (Minor Discontinuity)"
+
+    return label, shadowing
 
 
 def _signed_value_near_peak(
@@ -533,6 +593,20 @@ def analyze_scan(
         if primary.cap_normalized_amplitude_index is not None:
             quality_metrics["cap_normalized_echo_index"] = primary.cap_normalized_amplitude_index
 
+        occlusion_label, far_shadowing = estimate_occlusion_severity(
+            primary=primary,
+            h_base=h_base,
+            h_scan=h_scan,
+            distance_cm=distance_cm,
+            geometry=geometry,
+            noise_sigma=noise_sigma,
+            direct_peak=direct_peak,
+            use_hilbert=det_cfg.use_hilbert_envelope,
+        )
+        quality_metrics["occlusion_severity"] = occlusion_label
+        if far_shadowing is not None:
+            quality_metrics["far_end_shadowing_ratio"] = round(far_shadowing, 3)
+
         return ScanAnalysisResult(
             scan_id=scan_id,
             mode=mode,
@@ -559,6 +633,8 @@ def analyze_scan(
             quality_metrics=quality_metrics,
             warnings=warnings,
             validated_fault_classes=list(det_cfg.validated_fault_classes),
+            occlusion_severity=occlusion_label,
+            far_end_shadowing_ratio=far_shadowing,
         )
 
     # Non-repeatable internal candidates -> inconclusive rather than false positive
@@ -628,4 +704,6 @@ def analyze_scan(
         quality_metrics=quality_metrics,
         warnings=warnings,
         validated_fault_classes=list(det_cfg.validated_fault_classes),
+        occlusion_severity="Clear",
+        far_end_shadowing_ratio=None,
     )

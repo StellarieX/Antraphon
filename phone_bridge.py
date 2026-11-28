@@ -30,7 +30,7 @@ from antraphon.calibration import (
 from antraphon.config import AudioDeviceConfig, DetectionConfig, ExcitationConfig, PipeGeometry
 from antraphon.detection import analyze_scan
 from antraphon.diagnostics import build_ai_measurement_packet, run_multimodal_diagnostics
-from antraphon.dsp import process_sweep_segments
+from antraphon.dsp import crop_around_direct, deconvolve_sweep, process_sweep_segments
 from antraphon.excitation import (
     band_advisory,
     build_playback_schedule,
@@ -322,16 +322,16 @@ def _build_phone_html() -> str:
     </div>
   </div>
 
-  <button id="btnCal" onclick="runCapture('calibrate')">1. Calibrate Empty Pipe (iPhone Sound)</button>
-  <button id="btnScan" class="primary" onclick="runCapture('scan')" disabled>2. Scan Pipe (iPhone Sound)</button>
+  <button id="btnCal" onclick="runCapture('calibrate')">1. Calibrate Empty Pipe (Fast 2s)</button>
+  <button id="btnScan" class="primary" onclick="runCapture('scan')" disabled>2. Scan Pipe (Fast 2s)</button>
 
   <div class="status" id="statusBox">
     <span class="dot" id="statusDot"></span>
-    <span id="statusText">Hold your iPhone speaker &amp; mic next to the open 20 mm pipe end (50–70% volume), then tap <strong>1. Calibrate Empty Pipe</strong>.</span>
+    <span id="statusText">Rest iPhone &amp; open 20 mm pipe on a flat desk (~5 mm gap, 50–70% volume), then tap <strong>1. Calibrate Empty Pipe</strong>.</span>
   </div>
 
   <details style="margin-top: 12px;">
-    <summary>Advanced Settings &amp; Cap Anchor</summary>
+    <summary>Advanced Settings, Coupling Check &amp; Cap Anchor</summary>
     <div class="row" style="margin-top: 10px;">
       <div>
         <label for="tempC">Room Temp (°C)</label>
@@ -362,8 +362,9 @@ def _build_phone_html() -> str:
         <input id="ampDbfs" type="number" step="1" value="-10" min="-24" max="-4" />
       </div>
     </div>
-    <button id="btnCap" class="subtle" onclick="runCapture('calibrate-cap')" disabled>Attach Far-End Rigid Cap Anchor (optional)</button>
-    <button id="btnPing" class="subtle" onclick="playTestTone()">Play 1s Speaker Check Tone (verify which speaker plays)</button>
+    <button id="btnCouple" class="subtle" onclick="runCapture('coupling-check')">Check Acoustic Coupling (1s SNR &amp; Peak)</button>
+    <button id="btnCap" class="subtle" onclick="runCapture('calibrate-cap')" disabled>Attach Far-End Rigid Cap Anchor (recommended)</button>
+    <button id="btnPing" class="subtle" onclick="playTestTone()">Play 1s Speaker Check Tone</button>
   </details>
 </div>
 
@@ -376,7 +377,7 @@ def _build_phone_html() -> str:
     <div class="big-val" id="resVal"></div>
   </div>
   <div class="metrics">
-    <div class="metric"><span>Resolution</span><strong id="mRes">—</strong></div>
+    <div class="metric"><span>Occlusion</span><strong id="mOcc">—</strong></div>
     <div class="metric"><span>Spread</span><strong id="mSpread">—</strong></div>
     <div class="metric"><span>Cancellation</span><strong id="mCancel">—</strong></div>
     <div class="metric"><span>Sweeps Kept</span><strong id="mSweeps">—</strong></div>
@@ -402,6 +403,7 @@ function setBusy(busy) {{
   document.getElementById('btnCal').disabled = busy;
   document.getElementById('btnScan').disabled = busy || !calibrated;
   document.getElementById('btnCap').disabled = busy || !calibrated;
+  document.getElementById('btnCouple').disabled = busy;
   document.getElementById('btnPing').disabled = busy;
 }}
 
@@ -512,6 +514,7 @@ async function runCapture(action) {{
   try {{
     const ctx = await ensureAudio();
     const fs = Math.round(ctx.sampleRate);
+    const repsVal = action === 'coupling-check' ? '1' : document.getElementById('reps').value;
     const params = new URLSearchParams({{
       fs: String(fs),
       length_cm: document.getElementById('lengthCm').value,
@@ -520,7 +523,7 @@ async function runCapture(action) {{
       temp_c: document.getElementById('tempC').value,
       f_start: document.getElementById('fStart').value,
       f_end: document.getElementById('fEnd').value,
-      repetitions: document.getElementById('reps').value,
+      repetitions: repsVal,
       amp_dbfs: document.getElementById('ampDbfs').value,
     }});
 
@@ -543,10 +546,13 @@ async function runCapture(action) {{
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || 'Server processing failed');
 
-    if (action === 'calibrate') {{
+    if (action === 'coupling-check') {{
+      const kind = data.good ? 'ok' : 'err';
+      setStatus(kind, `Coupling ${{data.verdict}} · SNR: <strong>${{data.direct_snr_db}} dB</strong> · Peak: ${{data.peak_abs}} · ${{data.advice}}`);
+    }} else if (action === 'calibrate') {{
       calibrated = Boolean(data.valid);
       if (calibrated) {{
-        setStatus('ok', `Empty-pipe baseline calibrated! Cancellation: <strong>${{data.quality_metrics.median_cancellation_db}} dB</strong>. Insert obstruction and tap <strong>2. Scan Pipe</strong>.`);
+        setStatus('ok', `Empty-pipe baseline calibrated! Cancellation: <strong>${{data.quality_metrics.median_cancellation_db}} dB</strong> · SNR: ${{data.quality_metrics.direct_snr_db}} dB. Ready to scan.`);
       }} else {{
         setStatus('err', 'Calibration failed quality check: ' + (data.warnings || []).join('; '));
       }}
@@ -558,7 +564,7 @@ async function runCapture(action) {{
       }}
     }} else if (action === 'scan') {{
       renderScanResult(data);
-      setStatus('ok', 'Scan complete! Saved to MacBook runs/ folder.');
+      setStatus('ok', 'Scan complete! Mirrored live to desktop console.');
     }}
   }} catch (err) {{
     setStatus('err', 'Error: ' + err.message);
@@ -577,7 +583,7 @@ function renderScanResult(data) {{
   let cls = 'inconclusive', title = 'Inconclusive Scan', val = 'RETRY';
   if (m.dsp_status === 'anomaly_detected' && m.estimated_location_cm !== null) {{
     cls = 'detected';
-    title = 'Possible Obstruction Detected';
+    title = 'Obstruction Detected';
     val = m.estimated_location_cm.toFixed(1) + ' cm';
   }} else if (m.dsp_status === 'no_detectable_anomaly') {{
     cls = 'clear';
@@ -589,7 +595,7 @@ function renderScanResult(data) {{
   document.getElementById('resTitle').textContent = title;
   document.getElementById('resVal').textContent = val;
 
-  document.getElementById('mRes').textContent = '~' + m.nominal_resolution_cm + ' cm';
+  document.getElementById('mOcc').textContent = m.occlusion_severity || '—';
   document.getElementById('mSpread').textContent = m.repeatability_spread_cm !== null ? m.repeatability_spread_cm + ' cm' : '—';
   document.getElementById('mCancel').textContent = (m.quality_metrics.direct_cancellation_db ?? '—') + ' dB';
   document.getElementById('mSweeps').textContent = (m.quality_metrics.kept_sweeps ?? '?') + ' / ' + (m.quality_metrics.total_sweeps ?? '?');
@@ -640,12 +646,12 @@ def _build_configs_from_qs(qs: dict[str, str]) -> tuple[PipeGeometry, Excitation
         fixture_id="iphone-webaudio",
     )
     geometry.validate()
-    exc = ExcitationConfig(
-        method="ess",
+    exc = ExcitationConfig.for_geometry(
+        geometry=geometry,
         sample_rate_hz=fs,
+        method="ess",
         f_start_hz=float(qs.get("f_start", "1000.0")),
         f_end_hz=float(qs.get("f_end", "8000.0")),
-        duration_s=0.8,
         repetitions=int(qs.get("repetitions", "5")),
         amplitude_dbfs=float(qs.get("amp_dbfs", "-10.0")),
     )
@@ -763,6 +769,47 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
             rms = float(np.sqrt(np.mean(mono**2))) if len(mono) else 0.0
             clip_frac = float(np.mean(np.abs(mono) >= det_cfg.clip_threshold)) if len(mono) else 0.0
             is_silent = peak_abs < 1e-4 or rms < 1e-5
+
+            if route == "/api/coupling-check":
+                segs = segment_continuous_recording(mono, schedule)
+                dec = deconvolve_sweep(
+                    segs[0].samples,
+                    sweep=sweep,
+                    local_pre_roll_samples=segs[0].local_pre_roll_samples,
+                    bandpass_hz=(exc.f_start_hz, exc.f_end_hz),
+                )
+                ir_w, t_w = crop_around_direct(dec, pre_s=0.005, post_s=0.030)
+                q_mask = t_w < -0.0015
+                q_noise = (
+                    1.4826 * float(np.median(np.abs(ir_w[q_mask] - np.median(ir_w[q_mask]))))
+                    if np.any(q_mask)
+                    else 1e-6
+                )
+                d_peak = float(np.max(np.abs(ir_w[np.abs(t_w) <= 0.0015])))
+                snr_db = 20.0 * float(np.log10(max(d_peak, 1e-12) / max(q_noise, 1e-12)))
+                clipped = clip_frac > det_cfg.max_clipping_fraction
+                good = (not is_silent) and (not clipped) and snr_db >= 20.0
+                if is_silent:
+                    verdict, advice = "SILENT", "Check mic permission and raise phone volume."
+                elif clipped:
+                    verdict, advice = "CLIPPED", "Lower phone volume slightly to avoid distortion."
+                elif snr_db < 20.0:
+                    verdict, advice = "WEAK", "Move phone bottom edge closer to pipe mouth (~5 mm gap) or increase volume."
+                else:
+                    verdict, advice = "GOOD", "Hold fixture steady and tap 1. Calibrate Empty Pipe."
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "good": good,
+                        "verdict": verdict,
+                        "peak_abs": round(peak_abs, 4),
+                        "direct_snr_db": round(snr_db, 1),
+                        "clipped": clipped,
+                        "silent": is_silent,
+                        "advice": advice,
+                    },
+                )
+                return
 
             if route == "/api/calibrate":
                 session, _ = build_open_calibration(

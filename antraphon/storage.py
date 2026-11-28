@@ -21,6 +21,7 @@ from antraphon.excitation import (
     generate_excitation,
     segment_continuous_recording,
 )
+from antraphon.report import generate_inspection_report_html
 
 
 def create_scan_id(mode: str = "live") -> str:
@@ -67,12 +68,37 @@ def save_scan_artifacts(
             time_s=session.time_s,
         )
 
+    # Save compact curves for instant interactive plotting & multi-scan comparisons
+    if len(result.distance_cm) > 0 and len(result.h_delta_envelope) == len(result.distance_cm):
+        np.savez_compressed(
+            scan_dir / "curves.npz",
+            distance_cm=result.distance_cm,
+            h_base=result.h_base,
+            h_scan=result.h_scan,
+            h_delta=result.h_delta,
+            h_delta_envelope=result.h_delta_envelope,
+            detection_threshold=np.array([result.detection_threshold], dtype=np.float64),
+            near_end_exclusion_cm=np.array([result.near_end_exclusion_cm], dtype=np.float64),
+            length_cm=np.array([session.geometry.length_cm], dtype=np.float64),
+        )
+
     if ai_report is not None:
         atomic_write_json(scan_dir / "ai_report.json", ai_report)
 
     if plot_paths:
         manifest_plots = {k: str(v.name) for k, v in plot_paths.items() if v.is_file()}
         atomic_write_json(scan_dir / "plots_manifest.json", manifest_plots)
+
+    # Always write a self-contained printable Field Inspection Report HTML
+    audio_label = f"{session.audio.input_name} -> {session.audio.output_name} ({session.audio.sample_rate_hz} Hz)"
+    generate_inspection_report_html(
+        packet=packet,
+        diagnostics=ai_report,
+        plot_paths=plot_paths,
+        out_path=scan_dir / "inspection_report.html",
+        calibration_id=session.calibration_id,
+        audio_summary=audio_label,
+    )
 
     atomic_write_json(
         runs_dir / "latest_scan.json",
@@ -85,6 +111,67 @@ def save_scan_artifacts(
     )
 
     return scan_dir
+
+
+def load_scan_curves(scan_dir: Path) -> dict[str, Any] | None:
+    """Load saved differential reflectogram curves for interactive rendering and comparisons."""
+    curves_path = scan_dir / "curves.npz"
+    if not curves_path.is_file():
+        return None
+    with np.load(curves_path) as data:
+        return {
+            "distance_cm": np.asarray(data["distance_cm"], dtype=np.float64),
+            "h_base": np.asarray(data["h_base"], dtype=np.float64),
+            "h_scan": np.asarray(data["h_scan"], dtype=np.float64),
+            "h_delta": np.asarray(data["h_delta"], dtype=np.float64),
+            "h_delta_envelope": np.asarray(data["h_delta_envelope"], dtype=np.float64),
+            "detection_threshold": float(data["detection_threshold"][0]),
+            "near_end_exclusion_cm": float(data["near_end_exclusion_cm"][0]),
+            "length_cm": float(data["length_cm"][0]),
+        }
+
+
+def load_verification_log(runs_dir: Path) -> list[dict[str, Any]]:
+    """Load persisted blind-verification trial entries."""
+    log_path = runs_dir / "verification_log.json"
+    if not log_path.is_file():
+        return []
+    try:
+        raw = json.loads(log_path.read_text(encoding="utf-8"))
+        return list(raw.get("trials", []))
+    except Exception:
+        return []
+
+
+def append_verification_trial(
+    runs_dir: Path,
+    scan_id: str,
+    dsp_status: str,
+    predicted_cm: float | None,
+    actual_cm: float | None,
+    occlusion_severity: str | None = None,
+    note: str = "",
+) -> dict[str, Any]:
+    """Append a blind verification trial with computed absolute error."""
+    trials = load_verification_log(runs_dir)
+    error_cm = (
+        round(abs(predicted_cm - actual_cm), 2)
+        if (predicted_cm is not None and actual_cm is not None)
+        else None
+    )
+    entry = {
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "scan_id": scan_id,
+        "dsp_status": dsp_status,
+        "predicted_cm": round(predicted_cm, 2) if predicted_cm is not None else None,
+        "actual_cm": round(actual_cm, 2) if actual_cm is not None else None,
+        "abs_error_cm": error_cm,
+        "occlusion_severity": occlusion_severity or "",
+        "note": note.strip(),
+    }
+    trials.append(entry)
+    atomic_write_json(runs_dir / "verification_log.json", {"trials": trials})
+    return entry
 
 
 def replay_saved_scan(

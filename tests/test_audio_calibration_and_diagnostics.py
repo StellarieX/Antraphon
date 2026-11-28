@@ -31,9 +31,21 @@ from antraphon.diagnostics import (
 )
 from antraphon.dsp import fractional_shift, process_sweep_segments
 from antraphon.excitation import segment_continuous_recording
-from antraphon.plots import generate_all_scan_plots
+from antraphon.plots import (
+    build_interactive_reflectogram,
+    build_interactive_xray_pipe,
+    build_multi_scan_comparison,
+    generate_all_scan_plots,
+)
 from antraphon.simulation import make_synthetic_audio_config, synthesize_open_cap_scan_suite
-from antraphon.storage import export_scan_bundle_zip, replay_saved_scan, save_scan_artifacts
+from antraphon.storage import (
+    append_verification_trial,
+    export_scan_bundle_zip,
+    load_scan_curves,
+    load_verification_log,
+    replay_saved_scan,
+    save_scan_artifacts,
+)
 
 
 class _FakeWasapiSettings:
@@ -362,3 +374,79 @@ def test_multimodal_api_failure_and_malformed_json_fallback(tmp_path: Path) -> N
     assert rep_ok.authoritative_dsp_status == "anomaly_detected"
     assert rep_ok.authoritative_location_cm == 48.2
     assert validate_model_json_response(good_json)["summary"].startswith("Repeatable")
+
+
+def test_field_inspection_report_interactive_plots_and_verification_log(tmp_path: Path) -> None:
+    """Verify printable HTML report, curves persistence, Plotly builders, and blind verification log."""
+    runs_dir = tmp_path / "runs"
+    geom = PipeGeometry(length_cm=50.0, inner_diameter_mm=20.0, temperature_c=25.0)
+    exc = ExcitationConfig.for_geometry(geom, sample_rate_hz=48000, repetitions=5)
+    det_cfg = DetectionConfig.for_geometry(geom)
+    audio_cfg = make_synthetic_audio_config(48000)
+
+    sweep, sched, y_open, y_cap, y_scan = synthesize_open_cap_scan_suite(
+        geometry=geom, excitation=exc, obstruction_cm=26.0, noise_std=0.001, seed=1101
+    )
+    session, _ = build_open_calibration(
+        y_open[:, None].astype(np.float32), y_open, sched, sweep, audio_cfg, geom, det_cfg, runs_dir, mode="synthetic", activate=False
+    )
+    session, _ = attach_cap_calibration(
+        session, y_cap[:, None].astype(np.float32), y_cap, sched, sweep, audio_cfg, det_cfg, runs_dir, activate=False
+    )
+    assert session.h_base is not None and session.baseline_mad is not None
+    scan_agg, _ = process_sweep_segments(
+        segment_continuous_recording(y_scan, sched), sweep, det_cfg, ref_ir=session.h_base, window_post_s=session.window_post_s
+    )
+    res = analyze_scan(
+        scan_id="scan_report_test",
+        mode="synthetic",
+        scan_agg=scan_agg,
+        h_base=session.h_base,
+        baseline_mad=session.baseline_mad,
+        geometry=geom,
+        excitation=exc,
+        det_cfg=det_cfg,
+        t_cap_s=session.cap.t_cap_s if session.cap else None,
+        cap_reference_valid=bool(session.cap and session.cap.cap_valid),
+        cap_peak_amplitude=session.cap.cap_peak_amplitude if session.cap else None,
+    )
+    scan_dir = runs_dir / "scans" / res.scan_id
+    plots = generate_all_scan_plots(res, geom, exc, scan_dir)
+    save_scan_artifacts(runs_dir, res, session, y_scan[:, None].astype(np.float32), plot_paths=plots)
+
+    # Verify printable HTML Field Inspection Report
+    report_html = scan_dir / "inspection_report.html"
+    assert report_html.is_file()
+    html_text = report_html.read_text(encoding="utf-8")
+    assert "ANTRAPHON" in html_text
+    assert "Obstruction / Discontinuity Detected" in html_text
+    assert "prototype" not in html_text.lower()
+    assert "hackathon" not in html_text.lower()
+
+    # Verify curves persistence & Plotly builders
+    curves = load_scan_curves(scan_dir)
+    assert curves is not None and len(curves["distance_cm"]) == len(res.distance_cm)
+    fig_xray = build_interactive_xray_pipe(
+        curves["distance_cm"], curves["h_delta_envelope"], geom.length_cm,
+        curves["near_end_exclusion_cm"], res.dsp_status, res.estimated_location_cm,
+        res.repeatability_spread_cm, res.occlusion_severity,
+    )
+    fig_refl = build_interactive_reflectogram(
+        curves["distance_cm"], curves["h_delta"], curves["h_delta_envelope"],
+        curves["detection_threshold"], geom.length_cm, curves["near_end_exclusion_cm"],
+        res.estimated_location_cm,
+    )
+    fig_cmp = build_multi_scan_comparison(
+        [{"label": "Scan A", "distance_cm": curves["distance_cm"], "h_delta_envelope": curves["h_delta_envelope"]}],
+        geom.length_cm,
+    )
+    assert len(fig_xray.data) >= 1 and len(fig_refl.data) >= 2 and len(fig_cmp.data) == 1
+
+    # Verify blind verification scorecard logging
+    entry = append_verification_trial(
+        runs_dir, res.scan_id, res.dsp_status, res.estimated_location_cm, 26.0, res.occlusion_severity, "solid plug"
+    )
+    assert entry["abs_error_cm"] is not None and entry["abs_error_cm"] < 2.0
+    log = load_verification_log(runs_dir)
+    assert len(log) == 1 and log[0]["scan_id"] == res.scan_id
+

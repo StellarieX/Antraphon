@@ -205,9 +205,9 @@ def build_playback_schedule(
     repetitions: int | None = None,
     output_channels: int = 1,
     selected_output_channel: int = 0,
-    expected_max_echo_s: float = 0.08,
-    latency_margin_s: float = 0.12,
-    min_quiet_gap_s: float = 0.35,
+    expected_max_echo_s: float = 0.05,
+    latency_margin_s: float = 0.08,
+    min_quiet_gap_s: float = 0.15,
 ) -> PlaybackSchedule:
     """Build a multi-sweep continuous playback schedule with verified quiet gaps.
 

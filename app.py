@@ -43,10 +43,19 @@ from antraphon.excitation import (
     generate_excitation,
     segment_continuous_recording,
 )
-from antraphon.plots import generate_all_scan_plots
+from antraphon.plots import (
+    build_interactive_reflectogram,
+    build_interactive_xray_pipe,
+    build_multi_scan_comparison,
+    generate_all_scan_plots,
+)
+from antraphon.report import generate_inspection_report_html
 from antraphon.storage import (
+    append_verification_trial,
     create_scan_id,
     export_scan_bundle_zip,
+    load_scan_curves,
+    load_verification_log,
     replay_saved_scan,
     save_scan_artifacts,
 )
@@ -124,6 +133,7 @@ def _load_archived_scan_into_state(scan_dir: Path) -> bool:
     ]
 
     qm = dict(summary.get("quality_metrics", {}))
+    curves = load_scan_curves(scan_dir)
     result = ScanAnalysisResult(
         scan_id=str(summary["scan_id"]),
         mode=summary.get("mode", "live"),
@@ -135,21 +145,23 @@ def _load_archived_scan_into_state(scan_dir: Path) -> bool:
         calibration_valid=bool(summary.get("calibration_valid", True)),
         cap_reference_valid=bool(summary.get("cap_reference_valid", False)),
         range_origin_mode=qm.get("range_origin_mode", "direct_approximate"),
-        near_end_exclusion_cm=0.0,
+        near_end_exclusion_cm=float(curves["near_end_exclusion_cm"]) if curves else 9.0,
         far_end_start_cm=0.0,
         detection_threshold=float(qm.get("detection_threshold", 0.0)),
         noise_sigma=float(qm.get("noise_sigma", 0.0)),
         time_s=np.empty(0, dtype=np.float64),
-        distance_cm=np.empty(0, dtype=np.float64),
-        h_base=np.empty(0, dtype=np.float64),
-        h_scan=np.empty(0, dtype=np.float64),
-        h_delta=np.empty(0, dtype=np.float64),
-        h_delta_envelope=np.empty(0, dtype=np.float64),
+        distance_cm=curves["distance_cm"] if curves else np.empty(0, dtype=np.float64),
+        h_base=curves["h_base"] if curves else np.empty(0, dtype=np.float64),
+        h_scan=curves["h_scan"] if curves else np.empty(0, dtype=np.float64),
+        h_delta=curves["h_delta"] if curves else np.empty(0, dtype=np.float64),
+        h_delta_envelope=curves["h_delta_envelope"] if curves else np.empty(0, dtype=np.float64),
         spectral_map=None,  # type: ignore[arg-type]
         candidate_peaks=candidates,
         quality_metrics=qm,
         warnings=list(summary.get("warnings", [])),
         validated_fault_classes=list(summary.get("validated_fault_classes", [])),
+        occlusion_severity=summary.get("occlusion_severity") or qm.get("occlusion_severity"),
+        far_end_shadowing_ratio=summary.get("far_end_shadowing_ratio"),
     )
 
     plot_names = {
@@ -568,6 +580,7 @@ def _render_results() -> None:
         unsafe_allow_html=True,
     )
 
+    occ_str = result.occlusion_severity or ("Clear" if result.dsp_status == "no_detectable_anomaly" else "—")
     spread_str = (
         f"±{result.repeatability_spread_cm / 2.0:.1f} cm"
         if result.repeatability_spread_cm is not None
@@ -582,8 +595,8 @@ def _render_results() -> None:
         f"""
         <div class="ap-metrics-grid">
             <div class="ap-metric">
-                <div class="ap-metric-label">Nominal Resolution</div>
-                <div class="ap-metric-val">~{result.nominal_resolution_cm:.1f} cm</div>
+                <div class="ap-metric-label">Occlusion Indicator</div>
+                <div class="ap-metric-val" style="font-size:0.92rem;">{occ_str}</div>
             </div>
             <div class="ap-metric">
                 <div class="ap-metric-label">Sweep Spread</div>
@@ -602,61 +615,170 @@ def _render_results() -> None:
         unsafe_allow_html=True,
     )
 
-    # Primary acoustic plots inside a crisp white instrument panel
-    if plots:
-        with st.container(border=True):
-            if plots.get("pipe_schematic") and plots["pipe_schematic"].is_file():
-                st.image(str(plots["pipe_schematic"]), width="stretch")
+    # Primary acoustic evidence inside a crisp white instrument panel
+    with st.container(border=True):
+        has_curves = len(result.distance_cm) > 10 and len(result.h_delta_envelope) == len(result.distance_cm)
+        if has_curves:
+            xray_fig = build_interactive_xray_pipe(
+                distance_cm=result.distance_cm,
+                h_delta_envelope=result.h_delta_envelope,
+                length_cm=session.geometry.length_cm,
+                near_end_exclusion_cm=result.near_end_exclusion_cm,
+                dsp_status=result.dsp_status,
+                estimated_location_cm=result.estimated_location_cm,
+                repeatability_spread_cm=result.repeatability_spread_cm,
+                occlusion_severity=result.occlusion_severity,
+            )
+            st.plotly_chart(xray_fig, use_container_width=True, config={"displayModeBar": False})
+        elif plots and plots.get("pipe_schematic") and plots["pipe_schematic"].is_file():
+            st.image(str(plots["pipe_schematic"]), width="stretch")
 
-            v_tabs = st.tabs(["Diagnostic Sheet", "Signed & Differential", "Distance-Frequency Map", "Peaks & Quality"])
-            with v_tabs[0]:
-                if plots.get("diagnostic_sheet") and plots["diagnostic_sheet"].is_file():
-                    st.image(str(plots["diagnostic_sheet"]), width="stretch")
-            with v_tabs[1]:
-                if plots.get("signed_reflectogram") and plots["signed_reflectogram"].is_file():
-                    st.image(str(plots["signed_reflectogram"]), width="stretch")
-                if plots.get("differential_reflectogram") and plots["differential_reflectogram"].is_file():
-                    st.image(str(plots["differential_reflectogram"]), width="stretch")
-            with v_tabs[2]:
-                if plots.get("spectral_reflectogram") and plots["spectral_reflectogram"].is_file():
-                    st.image(str(plots["spectral_reflectogram"]), width="stretch")
-            with v_tabs[3]:
-                if result.candidate_peaks:
-                    st.dataframe(
-                        [
-                            {
-                                "Distance (cm)": c.distance_cm,
-                                "Region": c.region,
-                                "Classification": c.label,
-                                "Env Amp": c.envelope_amplitude,
-                                "Signed Amp": c.signed_amplitude,
-                                "SNR (σ)": c.snr_sigma,
-                                "Agreement": c.sweep_agreement_fraction,
-                                "Note": c.reverberation_note or "",
-                            }
-                            for c in result.candidate_peaks
-                        ],
-                        width="stretch",
-                        hide_index=True,
-                    )
-                else:
-                    st.caption("No peaks exceeded the configured detection threshold.")
-                if result.warnings:
-                    st.markdown("**Quality & Physics Notes**")
-                    for w in result.warnings:
-                        st.write(f"- {w}")
+        v_tabs = st.tabs(
+            [
+                "Interactive Reflectogram",
+                "3-Panel Diagnostic Sheet",
+                "Multi-Scan Comparison",
+                "Peaks & Quality",
+            ]
+        )
+        with v_tabs[0]:
+            if has_curves:
+                refl_fig = build_interactive_reflectogram(
+                    distance_cm=result.distance_cm,
+                    h_delta=result.h_delta,
+                    h_delta_envelope=result.h_delta_envelope,
+                    detection_threshold=result.detection_threshold,
+                    length_cm=session.geometry.length_cm,
+                    near_end_exclusion_cm=result.near_end_exclusion_cm,
+                    estimated_location_cm=result.estimated_location_cm,
+                )
+                st.plotly_chart(refl_fig, use_container_width=True, config={"displayModeBar": False})
+            elif plots and plots.get("differential_reflectogram") and plots["differential_reflectogram"].is_file():
+                st.image(str(plots["differential_reflectogram"]), width="stretch")
+            if plots and plots.get("spectral_reflectogram") and plots["spectral_reflectogram"].is_file():
+                st.image(str(plots["spectral_reflectogram"]), width="stretch")
+        with v_tabs[1]:
+            if plots and plots.get("diagnostic_sheet") and plots["diagnostic_sheet"].is_file():
+                st.image(str(plots["diagnostic_sheet"]), width="stretch")
+            else:
+                st.caption("Composite diagnostic sheet unavailable for this scan.")
+        with v_tabs[2]:
+            scans_root = RUNS_DIR / "scans"
+            comparable = (
+                sorted(
+                    [p for p in scans_root.iterdir() if p.is_dir() and (p / "curves.npz").is_file()],
+                    reverse=True,
+                )
+                if scans_root.is_dir()
+                else []
+            )
+            if len(comparable) >= 2:
+                picked_dirs = st.multiselect(
+                    "Select scans to overlay (track obstruction movement or buildup)",
+                    comparable,
+                    default=comparable[:2],
+                    format_func=lambda p: p.name,
+                )
+                if picked_dirs:
+                    overlay_items: list[dict[str, Any]] = []
+                    for d_path in picked_dirs:
+                        cv = load_scan_curves(d_path)
+                        if cv:
+                            overlay_items.append(
+                                {
+                                    "label": d_path.name,
+                                    "distance_cm": cv["distance_cm"],
+                                    "h_delta_envelope": cv["h_delta_envelope"],
+                                }
+                            )
+                    if overlay_items:
+                        cmp_fig = build_multi_scan_comparison(overlay_items, session.geometry.length_cm)
+                        st.plotly_chart(cmp_fig, use_container_width=True, config={"displayModeBar": False})
+            else:
+                st.caption("Run at least two scans to overlay and compare acoustic signatures over time.")
+        with v_tabs[3]:
+            if result.candidate_peaks:
+                st.dataframe(
+                    [
+                        {
+                            "Distance (cm)": c.distance_cm,
+                            "Region": c.region,
+                            "Classification": c.label,
+                            "Env Amp": c.envelope_amplitude,
+                            "Signed Amp": c.signed_amplitude,
+                            "SNR (σ)": c.snr_sigma,
+                            "Agreement": c.sweep_agreement_fraction,
+                            "Note": c.reverberation_note or "",
+                        }
+                        for c in result.candidate_peaks
+                    ],
+                    width="stretch",
+                    hide_index=True,
+                )
+            else:
+                st.caption("No peaks exceeded the configured detection threshold.")
+            if result.warnings:
+                st.markdown("**Quality & Physics Notes**")
+                for w in result.warnings:
+                    st.write(f"- {w}")
 
-    # Diagnostic interpretation & ZIP export
+    # Blind Verification Scorecard (measure & log live physical accuracy)
+    with st.expander("Blind Verification Scorecard (Log Ground-Truth Distance)", expanded=False):
+        st.caption(
+            "Lock the scan prediction above first, then measure the actual obstruction distance "
+            "with a ruler and record it below to track real-world MAE and false-positive rate."
+        )
+        vc1, vc2, vc3, vc4 = st.columns([1.1, 1.0, 1.5, 1.0], vertical_alignment="bottom")
+        with vc1:
+            is_empty_ground_truth = st.checkbox("Pipe was empty", value=False, key="ver_empty_gt")
+        with vc2:
+            actual_cm = st.number_input(
+                "Measured Distance (cm)",
+                min_value=0.0,
+                max_value=float(session.geometry.length_cm),
+                value=min(25.0, float(session.geometry.length_cm)),
+                step=0.5,
+                disabled=is_empty_ground_truth,
+                key="ver_actual_cm",
+            )
+        with vc3:
+            ver_note = st.text_input("Trial Note", value="", placeholder="e.g. Solid plug / Partial card", key="ver_note")
+        with vc4:
+            if st.button("Record Trial", width="stretch", key="ver_record_btn"):
+                append_verification_trial(
+                    runs_dir=RUNS_DIR,
+                    scan_id=result.scan_id,
+                    dsp_status=result.dsp_status,
+                    predicted_cm=result.estimated_location_cm,
+                    actual_cm=None if is_empty_ground_truth else float(actual_cm),
+                    occlusion_severity=result.occlusion_severity,
+                    note=ver_note,
+                )
+                st.success("Trial recorded to verification scorecard.")
+
+        trials = load_verification_log(RUNS_DIR)
+        if trials:
+            errors = [t["abs_error_cm"] for t in trials if t.get("abs_error_cm") is not None]
+            empty_trials = [t for t in trials if t.get("actual_cm") is None]
+            empty_fps = sum(1 for t in empty_trials if t.get("dsp_status") == "anomaly_detected")
+            s1, s2, s3, s4 = st.columns(4)
+            s1.metric("Logged Trials", str(len(trials)))
+            s2.metric("Median Abs Error", f"{float(np.median(errors)):.1f} cm" if errors else "—")
+            s3.metric("Worst Error", f"{float(np.max(errors)):.1f} cm" if errors else "—")
+            s4.metric("Empty False Positives", f"{empty_fps}/{len(empty_trials)}" if empty_trials else "—")
+            st.dataframe(trials, width="stretch", hide_index=True)
+
+    # Diagnostic interpretation & Export
     st.markdown('<div class="ap-section-label">Diagnostic Report & Export</div>', unsafe_allow_html=True)
     with st.container(border=True):
         ai_status = get_ai_runtime_status()
         packet = build_ai_measurement_packet(result, session.geometry, session.excitation)
         cached_reports: dict[str, dict[str, Any]] = st.session_state["ai_reports"]
 
-        c_opt, c_run, c_zip = st.columns([2.6, 1.1, 1.1], vertical_alignment="center")
+        c_opt, c_run, c_rep, c_zip = st.columns([2.1, 0.95, 1.15, 0.95], vertical_alignment="center")
         with c_opt:
             opt_in = st.checkbox(
-                "Send diagnostic PNG + measurement JSON to external vision model",
+                "Send diagnostic PNG + JSON to vision model",
                 value=st.session_state["ai_opt_in"],
                 key="ai_opt_in_widget",
                 help="Raw microphone WAVs are never uploaded. Note: spectrograms can carry indirect traces of ambient speech.",
@@ -687,6 +809,34 @@ def _render_results() -> None:
                 cached_reports[result.scan_id] = cached
                 if scan_dir and scan_dir.is_dir():
                     (scan_dir / "ai_report.json").write_text(json.dumps(cached, indent=2), encoding="utf-8")
+                    generate_inspection_report_html(
+                        packet=packet,
+                        diagnostics=cached,
+                        plot_paths=plots,
+                        out_path=scan_dir / "inspection_report.html",
+                        calibration_id=session.calibration_id,
+                        audio_summary=f"{session.audio.input_name} -> {session.audio.output_name}",
+                    )
+
+        with c_rep:
+            if scan_dir and scan_dir.is_dir():
+                rep_html_path = scan_dir / "inspection_report.html"
+                if not rep_html_path.is_file():
+                    generate_inspection_report_html(
+                        packet=packet,
+                        diagnostics=cached,
+                        plot_paths=plots,
+                        out_path=rep_html_path,
+                        calibration_id=session.calibration_id,
+                        audio_summary=f"{session.audio.input_name} -> {session.audio.output_name}",
+                    )
+                st.download_button(
+                    label="Report (HTML)",
+                    data=rep_html_path.read_bytes(),
+                    file_name=f"{result.scan_id}_report.html",
+                    mime="text/html",
+                    width="stretch",
+                )
 
         with c_zip:
             if scan_dir and scan_dir.is_dir():
@@ -830,12 +980,12 @@ def main() -> None:
             temperature_assumed=False,
             fixture_id="default",
         )
-        exc_cfg = ExcitationConfig(
-            method=method,  # type: ignore[arg-type]
+        exc_cfg = ExcitationConfig.for_geometry(
+            geometry=geometry,
             sample_rate_hz=audio_cfg.sample_rate_hz,
+            method=method,  # type: ignore[arg-type]
             f_start_hz=f_start,
             f_end_hz=f_end,
-            duration_s=0.8,
             repetitions=repetitions,
             amplitude_dbfs=amp_dbfs,
         )

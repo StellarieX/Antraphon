@@ -11,7 +11,7 @@
 
 ## Overview
 
-**ANTRAPHON** is an acoustic non-destructive testing (NDT) prototype for dry, air-filled PVC pipes. Using a standard laptop speaker and microphone—or a smartphone browser companion over local HTTPS—it injects a Farina exponential sine sweep (ESS), records full-duplex PCM reflections, runs deterministic differential reflectometry to estimate the location of an internal obstruction, exports high-resolution acoustic diagnostic plots, and optionally sends those visual plots plus structured DSP measurements to a vision-capable model for interpretation.
+**ANTRAPHON** is an acoustic non-destructive testing (NDT) system for dry, air-filled PVC pipes. Using a standard laptop speaker and microphone—or a smartphone browser companion over local HTTPS—it injects a Farina exponential sine sweep (ESS), records full-duplex PCM reflections, runs deterministic differential reflectometry to estimate the location and empirical occlusion severity of an internal obstruction, renders interactive Acoustic X-Ray and spectral evidence views, exports self-contained printable NDT Field Inspection Reports, and optionally sends acoustic diagnostic sheets plus structured DSP measurements to a vision-capable model for interpretation.
 
 - **Offline-first deterministic DSP:** All excitation, inverse filtering, sub-sample fractional alignment, baseline subtraction, peak detection, quality gates, and plotting run 100% locally with zero API keys required.
 - **Honest reliability gates:** Returns one of three explicit states—`anomaly_detected`, `no_detectable_anomaly`, or `inconclusive`—and refuses to fabricate distances when calibration, SNR, clipping, or sweep stability fails.
@@ -21,11 +21,11 @@
 
 | Layer | Implementation |
 | :--- | :--- |
-| **Excitation & Scheduling** | Farina ESS ($K = T / \ln(f_2/f_1)$) with normalized self-convolution inverse filter and `linear_chirp` fallback; circular-duct cutoff advisory ($f_c = 1.841 c / (\pi D)$); continuous multi-sweep duplex scheduling with overlap checks. |
-| **Audio Acquisition** | Native full-duplex PCM via `sounddevice` (PortAudio), WASAPI-preferred discovery on Windows, explicit input/output channel and rate negotiation, multichannel mic-array preservation without downmixing, two-level (`+6 dB`) integrity self-test, plus an HTTPS iPhone/mobile Web Audio companion (`phone_bridge.py`). |
+| **Excitation & Scheduling** | Geometry-adaptive Farina ESS ($K = T / \ln(f_2/f_1)$; fast `0.30 s` sweeps / `~2.2 s` total capture for short pipes $\le 75\text{ cm}$) with normalized self-convolution inverse filter and `linear_chirp` fallback; circular-duct cutoff advisory ($f_c = 1.841 c / (\pi D)$); overlap-checked continuous duplex scheduling. |
+| **Audio Acquisition** | Native full-duplex PCM via `sounddevice` (PortAudio), WASAPI-preferred discovery on Windows, explicit input/output channel and rate negotiation, multichannel mic-array preservation without downmixing, two-level (`+6 dB`) integrity self-test, plus an HTTPS iPhone/mobile Web Audio companion (`phone_bridge.py`) with 1-second live acoustic coupling pre-check. |
 | **Core DSP** | Linear `fftconvolve` deconvolution, negative-lag 2nd/3rd harmonic diagnostics, filter-before-crop zero-phase bandpass (`sosfiltfilt`), coarse + parabolic + bounded least-squares fractional-delay alignment, pre-normalization `A5/A1` sweep drift monitoring, median/MAD aggregation, and rate-scaled short-window STFT mapping. |
-| **Detection & Calibration** | Cap-anchored range conversion ($t_0 = t_{\text{cap}} - 2L/c$, no double standoff subtraction), direct-origin fallback, band-limited sidelobe suppression, far-end-only rejection, tentative reverberation-multiple tagging ($p=0$, $p=-S$), atomic `runs/active_calibration.json` manifests, and metadata-isolated WAV replay. |
-| **UI, Diagnostics & Export** | Minimal local Streamlit instrument (`app.py`) with QR pairing & live mirror for phone captures, 4 exportable Matplotlib plots + 3-panel diagnostic sheet, opt-in Gemini/OpenAI vision adapter with deterministic offline fallback, and portable ZIP bundle export. |
+| **Detection & Severity** | Cap-anchored range conversion ($t_0 = t_{\text{cap}} - 2L/c$, no double standoff subtraction), direct-origin fallback, band-limited sidelobe suppression, far-end-only rejection, tentative reverberation-multiple tagging ($p=0$, $p=-S$), dual-feature empirical **Occlusion Severity** (reflection amplitude + far-end shadowing attenuation), atomic `runs/active_calibration.json` manifests, and metadata-isolated WAV replay. |
+| **Console, Reports & AI** | Minimal local Streamlit console (`app.py`) with interactive Plotly **Acoustic X-Ray**, **Multi-Scan Comparison**, **Blind Verification Scorecard** (live MAE & false-positive tracking), QR pairing & live phone mirror, 4 exportable Matplotlib PNGs + 3-panel sheet, opt-in Gemini/OpenAI vision adapter with offline fallback, 1-click printable **HTML Field Inspection Report** (`antraphon/report.py`), and ZIP bundle export. |
 
 ## Repository Layout
 
@@ -41,11 +41,12 @@
 │   ├── dsp.py                 # Inverse filtering, fractional alignment, drift check, STFT
 │   ├── detection.py           # Range conversion, sidelobe/reverb guards, quality gates
 │   ├── calibration.py         # Atomic calibration manifests & compatibility validation
-│   ├── plots.py               # Signed, differential, STFT, schematic & 3-panel sheet PNGs
+│   ├── plots.py               # Static PNGs + interactive Plotly X-Ray & comparison views
+│   ├── report.py              # Self-contained printable HTML Field Inspection Report generator
 │   ├── diagnostics.py         # Optional Gemini/OpenAI vision adapter + offline fallback
 │   ├── simulation.py          # Deterministic seeded synthetic pipe simulator (for tests)
-│   └── storage.py             # Scan persistence, isolated WAV replay & ZIP export
-├── tests/                     # 21 automated deterministic pytest unit & integration tests
+│   └── storage.py             # Scan persistence, curves, verification log, replay & ZIP export
+├── tests/                     # 24 automated deterministic pytest unit & integration tests
 ├── docs/
 │   └── ARCHITECTURE.md        # Detailed DSP mathematics, pipeline & safety boundaries
 ├── assets/
@@ -154,7 +155,7 @@ Raw microphone WAVs are never uploaded. Note that acoustic spectrograms can stil
 python -m pytest -q
 ```
 
-The test suite runs deterministically without physical audio hardware (21 tests covering 44.1/48 kHz range conversion, ESS harmonic separation, fractional vs. integer alignment, pre-normalization sweep drift, reverberation multiples with and without standoff, polarity preservation, far-end-only rejection, quality gates, short 50 cm / 20 mm pipe tuning, mocked stereo/mic-array negotiation, manifest persistence/invalidation, isolated replay, ZIP export, and AI error fallback).
+The test suite runs deterministically without physical audio hardware (24 tests covering 44.1/48 kHz range conversion, ESS harmonic separation, fast short-pipe sweep scheduling, fractional vs. integer alignment, pre-normalization sweep drift, reverberation multiples with and without standoff, polarity preservation, far-end-only rejection, dual-feature occlusion severity, quality gates, short 50 cm / 20 mm pipe tuning, mocked stereo/mic-array negotiation, manifest persistence/invalidation, isolated replay, interactive Plotly builders, printable HTML inspection reports, blind verification logging, ZIP export, and AI error fallback).
 
 ## Scientific Scope & Limitations
 

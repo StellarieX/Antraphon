@@ -1,6 +1,7 @@
 numpy>=1.26,<3
 scipy>=1.13,<2
 matplotlib>=3.8,<4
+plotly>=5.20,<7
 sounddevice>=0.4.7,<1
 streamlit>=1.36,<2
 pytest>=8.0,<10
