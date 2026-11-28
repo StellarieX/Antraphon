@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="assets/ANTRAPHON_Logo.png" alt="ANTRAPHON" width="420" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/ANTRAPHON_Logo_dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/ANTRAPHON_Logo_light.png" />
+    <img src="assets/ANTRAPHON_Logo_light.png" alt="ANTRAPHON" width="400" />
+  </picture>
 </p>
 
 <p align="center">
@@ -36,7 +40,11 @@ In a **~2.2-second acoustic acquisition after calibration**, ANTRAPHON transmits
 Evaluated across **18 real hardware runs** on a **`50.0 cm × 25.0 mm` ID dry PVC pipe** at `25 °C` (`c ≈ 346.5 m/s`, `48 kHz`, `1.0–4.8 kHz` ESS, nominal spatial resolution `4.56 cm`) using an iPhone over local HTTPS (`phone_bridge.py`) mirrored live to macOS. See [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md) for the complete 18-run replay-verified ledger and uncertainty methodology.
 
 <p align="center">
-  <img src="docs/assets/hardware_benchmarks.png" alt="ANTRAPHON Empirical Hardware Benchmark Waveforms" width="900" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks_minimal_dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks_minimal_light.png" />
+    <img src="docs/assets/benchmarks_minimal_light.png" alt="ANTRAPHON Empirical Hardware Benchmarks" width="100%" />
+  </picture>
 </p>
 
 | Validation Category (Runs) | Real Physical Objects Tested | Deterministic Verdict | Observed Measurement (Repeatability Spread) | Relative Severity / Advisory | Direct Cancellation | Sweeps Kept |
@@ -98,7 +106,8 @@ Single-ended acoustic reflectometry inherently has a near-end speaker-to-microph
 │   ├── ARCHITECTURE.md        # DSP mathematics, noise estimation, Dual-End Fusion & safety boundaries
 │   ├── BENCHMARKS.md          # Complete 18-run empirical hardware benchmark ledger & methodology
 │   └── assets/
-│       └── hardware_benchmarks.png  # 4-panel real hardware waveform evidence plot
+│       ├── benchmarks_minimal_dark.png   # Minimal transparent waveforms (dark mode)
+│       └── benchmarks_minimal_light.png  # Minimal transparent waveforms (light mode)
 ├── assets/
 │   └── ANTRAPHON_Logo.png     # Monochrome instrument brand mark
 ├── .streamlit/config.toml     # Daylight Swiss-instrument Streamlit theme

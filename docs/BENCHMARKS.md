@@ -2,7 +2,13 @@
 
 This document records the complete empirical hardware validation ledger for **ANTRAPHON** replayed deterministically against the current DSP engine (`v1.0.1+`, `28/28` automated tests passing).
 
-![ANTRAPHON Empirical Hardware Benchmark Waveforms](assets/hardware_benchmarks.png)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks_minimal_dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks_minimal_light.png" />
+    <img src="assets/benchmarks_minimal_light.png" alt="ANTRAPHON Empirical Hardware Benchmarks" width="100%" />
+  </picture>
+</p>
 
 ---
 
