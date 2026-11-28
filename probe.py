@@ -23,6 +23,7 @@ from antraphon.audio import (
 from antraphon.calibration import (
     attach_cap_calibration,
     build_open_calibration,
+    compute_window_post_s,
     load_active_calibration,
     resolve_live_devices_for_session,
     validate_calibration_compatibility,
@@ -37,6 +38,7 @@ from antraphon.excitation import (
     generate_excitation,
     segment_continuous_recording,
 )
+from antraphon.installed import screen_straight_pipe
 from antraphon.plots import generate_all_scan_plots
 from antraphon.simulation import (
     make_synthetic_audio_config,
@@ -259,6 +261,34 @@ def cmd_calibrate_cap(args: argparse.Namespace) -> int:
     return 0 if cap_data.cap_valid else 2
 
 
+def cmd_scan_straight(args: argparse.Namespace) -> int:
+    geometry = PipeGeometry(
+        length_cm=args.length_cm, inner_diameter_mm=args.diameter_mm,
+        standoff_cm=args.standoff_cm, temperature_c=args.temp_c, temperature_assumed=False,
+    )
+    geometry.validate()
+    audio, _ = negotiate_audio_config(input_id=args.input_id, output_id=args.output_id)
+    excitation = ExcitationConfig.for_geometry(geometry, sample_rate_hz=audio.sample_rate_hz)
+    excitation.validate_for_geometry(geometry)
+    detection = DetectionConfig.for_geometry(geometry)
+    sweep = generate_excitation(excitation)
+    schedule = build_playback_schedule(
+        sweep, output_channels=audio.output_channels, selected_output_channel=audio.selected_output_channel,
+        expected_max_echo_s=2.0 * (geometry.length_m + geometry.standoff_m) / geometry.sound_speed_m_s,
+    )
+    captured = play_and_record(schedule.playback_2d, audio)
+    response, _ = process_sweep_segments(
+        segment_continuous_recording(captured.selected_mono, schedule), sweep, detection,
+        window_post_s=compute_window_post_s(geometry),
+    )
+    result = screen_straight_pipe(
+        response, geometry, excitation, detection, capture_clipped=captured.is_clipped,
+        capture_silent=captured.is_silent, stream_flags=captured.status_flags,
+    )
+    print(json.dumps(result, indent=2))
+    return 2 if result["status"] == "inconclusive" else 0
+
+
 def cmd_scan(args: argparse.Namespace) -> int:
     runs_dir = Path(args.runs_dir)
     session = load_active_calibration(runs_dir)
@@ -322,6 +352,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         raw_clipping_fraction=capture.clipping_fraction,
         raw_is_silent=capture.is_silent,
         stream_flags=capture.status_flags,
+        scan_temperature_c=getattr(args, "temp_c", None),
     )
     scan_dir = runs_dir / "scans" / scan_id
     plots = generate_all_scan_plots(result, session.geometry, session.excitation, scan_dir)
@@ -523,6 +554,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--enable-ai", action="store_true", help="Opt in to sending PNG+JSON to configured AI API.")
     p_scan.add_argument("--export-zip", action="store_true", help="Export scan bundle ZIP.")
     p_scan.set_defaults(func=cmd_scan)
+
+    p_straight = sub.add_parser("scan-straight", help="Experimental baseline-free echo screen for a known dry straight pipe.")
+    p_straight.add_argument("--length-cm", type=float, required=True)
+    p_straight.add_argument("--diameter-mm", type=float, required=True)
+    p_straight.add_argument("--temp-c", type=float, required=True)
+    p_straight.add_argument("--standoff-cm", type=float, default=0.0)
+    p_straight.add_argument("--input-id", type=int, default=None)
+    p_straight.add_argument("--output-id", type=int, default=None)
+    p_straight.set_defaults(func=cmd_scan_straight)
 
     p_rep = sub.add_parser("replay", help="Replay a recorded scan WAV using its saved metadata.")
     p_rep.add_argument("--wav", required=True, help="Path to saved raw.wav or scan directory.")

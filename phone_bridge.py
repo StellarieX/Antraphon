@@ -939,6 +939,7 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
                     raw_clipping_fraction=clip_frac,
                     raw_is_silent=is_silent,
                     extra_warnings=band_advisory(session.excitation, session.geometry),
+                    scan_temperature_c=geometry.temperature_c,
                 )
                 scan_dir = self.runs_dir / "scans" / scan_id
                 plots = generate_all_scan_plots(result, session.geometry, session.excitation, scan_dir)

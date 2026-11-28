@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Literal
 
 import numpy as np
 from scipy import signal
 
-from antraphon.config import DetectionConfig, ExcitationConfig, PipeGeometry
+from antraphon.config import DetectionConfig, ExcitationConfig, PipeGeometry, speed_of_sound_m_s
 from antraphon.dsp import (
     AggregatedResponse,
     SpectralReflectogram,
@@ -308,6 +308,25 @@ def _evaluate_sweep_repeatability(
     return agreement, spread_cm
 
 
+def _scan_on_reference_grid(
+    scan: AggregatedResponse, reference_speed_m_s: float, scan_speed_m_s: float,
+) -> AggregatedResponse:
+    """Interpolate scan samples at the new delays for the same physical distances."""
+    if scan_speed_m_s == reference_speed_m_s:
+        return scan
+    scan_delays = scan.time_s * (reference_speed_m_s / scan_speed_m_s)
+
+    def resample(values: np.ndarray) -> np.ndarray:
+        return np.interp(scan_delays, scan.time_s, values)
+
+    return replace(
+        scan,
+        h_median=resample(scan.h_median),
+        mad=resample(scan.mad),
+        aligned_sweeps=[replace(sweep, ir_scaled=resample(sweep.ir_scaled)) for sweep in scan.aligned_sweeps],
+    )
+
+
 def analyze_scan(
     scan_id: str,
     mode: Literal["live", "replay", "synthetic"],
@@ -325,9 +344,16 @@ def analyze_scan(
     raw_is_silent: bool = False,
     stream_flags: list[str] | None = None,
     extra_warnings: list[str] | None = None,
+    scan_temperature_c: float | None = None,
 ) -> ScanAnalysisResult:
     """Run full differential reflectometry, quality gates, peak detection, and STFT mapping."""
     c = geometry.sound_speed_m_s
+    if scan_temperature_c is not None:
+        if not -20.0 <= scan_temperature_c <= 70.0:
+            raise ValueError("Scan temperature is outside the supported air temperature range.")
+        if mode == "live" and abs(scan_temperature_c - geometry.temperature_c) >= 2.0:
+            raise ValueError("Pipe temperature changed by at least 2 °C. Re-check the empty pipe.")
+        scan_agg = _scan_on_reference_grid(scan_agg, c, speed_of_sound_m_s(scan_temperature_c))
     fs = excitation.sample_rate_hz
     time_s = scan_agg.time_s
     sample_spacing_cm = (c / (2.0 * fs)) * 100.0
@@ -359,6 +385,11 @@ def analyze_scan(
     )
 
     warnings: list[str] = list(extra_warnings or [])
+    if scan_temperature_c is not None and scan_temperature_c != geometry.temperature_c:
+        warnings.append(
+            f"Time-of-flight correction used {scan_temperature_c:.1f} °C for the scan and "
+            f"{geometry.temperature_c:.1f} °C for the reference."
+        )
     if geometry.temperature_assumed:
         warnings.append(
             f"Room temperature assumed to be {geometry.temperature_c:.1f} C (c={c:.1f} m/s)."
@@ -423,6 +454,7 @@ def analyze_scan(
     )
 
     quality_metrics: dict[str, Any] = {
+        "scan_temperature_c": scan_temperature_c,
         "kept_sweeps": len(scan_agg.kept_indices),
         "total_sweeps": len(scan_agg.aligned_sweeps),
         "rejected_sweeps": len(scan_agg.rejected_indices),

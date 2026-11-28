@@ -319,6 +319,7 @@ def replay_saved_scan(
         raw_clipping_fraction=clip_frac,
         raw_is_silent=is_silent,
         extra_warnings=[f"Replayed from recorded WAV ({wav_path.name}) using its own saved metadata."],
+        scan_temperature_c=raw_meta.get("summary", {}).get("quality_metrics", {}).get("scan_temperature_c"),
     )
     return result, session, raw_audio
 
@@ -336,7 +337,7 @@ Strict Physics & Honesty Rules:
 4. Do not invent confidence percentages or exact blockage dimensions beyond the measured data.
 
 Provide a concise, high-signal report with:
-1. Executive Verdict (`dsp_status`, location ± spread if detected, occlusion indicator, sweeps accepted)
+1. Executive Verdict (`dsp_status`, location if detected, within-capture sweep range, occlusion indicator, sweeps accepted)
 2. Plot & Metric Cross-Check (Signed Reflectogram, Differential Envelope vs Threshold, STFT passband)
 3. Signal Quality & Confounders (direct cancellation dB, SNR, gain alpha/drift, dead zone, cap anchor status)
 4. Ranked Physical Hypotheses (clearly labeled as unconfirmed hypotheses)

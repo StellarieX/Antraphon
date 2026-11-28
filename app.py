@@ -1286,6 +1286,7 @@ def main() -> None:
                     raw_is_silent=capture.is_silent,
                     stream_flags=capture.status_flags,
                     extra_warnings=neg_warnings + band_advisory(active_cal.excitation, active_cal.geometry),
+                    scan_temperature_c=geometry.temperature_c,
                 )
                 scan_dir = RUNS_DIR / "scans" / scan_id
                 plots = generate_all_scan_plots(result, active_cal.geometry, active_cal.excitation, scan_dir)

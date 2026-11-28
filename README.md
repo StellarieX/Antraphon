@@ -158,7 +158,15 @@ python phone_bridge.py --host YOUR_LAPTOP_IP --port 8502
 4. Insert an obstruction and tap **2. Scan Pipe** — the **Acoustic X-Ray**, **Differential Reflectogram**, **3-Panel Diagnostic Sheet**, and **Summary & Export** update live on the laptop.
 5. For near-end or far-end obstructions (or cross-verification), scan from the opposite end and open the **Dual-End Fusion** tab.
 
-For live scans, the sweep end is limited to 80% of the first higher-order cutoff for the entered diameter. A narrower usable band reduces nominal spatial resolution. Recalibrate when the current temperature differs by 2 °C or more or the baseline is older than 24 hours. For CLI scans, pass `--temp-c` with the current pipe-air temperature.
+For live scans, the sweep end is limited to 80% of the first higher-order cutoff for the entered diameter. A narrower usable band reduces nominal spatial resolution. Recalibrate when the current temperature differs by 2 °C or more or the baseline is older than 24 hours. When a current pipe-air temperature is supplied, the scan's echo samples are aligned to the reference distances before subtraction. The raw recording and reference remain unchanged. Replay reads the scan temperature from the saved metadata. For CLI scans, pass `--temp-c` with the current pipe-air temperature.
+
+### Experimental baseline-free screen
+
+Use this CLI command on a known straight, dry, air-filled pipe to screen for repeatable echoes without an empty reference. It returns approximate echo distances and reports whether a repeatable echo appeared near the expected pipe end. Confirm any unexplained echo with another position or an independent inspection. Validate the setup on blind trials before field use.
+
+```bash
+python probe.py scan-straight --length-cm 120 --diameter-mm 25 --temp-c 25
+```
 
 ### 2. CLI Hardware Validation & Offline Replay
 ```bash
