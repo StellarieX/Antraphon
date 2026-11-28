@@ -13,6 +13,7 @@ from ipaddress import IPv4Address
 import json
 import secrets
 import ssl
+import threading
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -44,6 +45,7 @@ from antraphon.storage import create_scan_id, save_scan_artifacts
 APP_ROOT = Path(__file__).resolve().parent
 RUNS_DIR = APP_ROOT / "runs"
 ASSETS_LOGO = APP_ROOT / "assets" / "ANTRAPHON_Logo.png"
+_BRIDGE_WORK_LOCK = threading.Lock()
 
 
 def _logo_data_uri() -> str:
@@ -848,109 +850,115 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
                 return
 
             if route == "/api/calibrate":
-                session, _ = build_open_calibration(
-                    raw_audio=raw_2d,
-                    selected_mono=mono,
-                    schedule=schedule,
-                    sweep=sweep,
-                    audio_cfg=audio_cfg,
-                    geometry=geometry,
-                    det_cfg=det_cfg,
-                    runs_dir=self.runs_dir,
-                    mode="live",
-                    clip_fraction=clip_frac,
-                    is_silent=is_silent,
-                    activate=True,
-                )
+                with _BRIDGE_WORK_LOCK:
+                    session, _ = build_open_calibration(
+                        raw_audio=raw_2d,
+                        selected_mono=mono,
+                        schedule=schedule,
+                        sweep=sweep,
+                        audio_cfg=audio_cfg,
+                        geometry=geometry,
+                        det_cfg=det_cfg,
+                        runs_dir=self.runs_dir,
+                        mode="live",
+                        clip_fraction=clip_frac,
+                        is_silent=is_silent,
+                        activate=True,
+                    )
                 self._send_json(HTTPStatus.OK, session.to_manifest_dict())
                 return
 
             if route == "/api/calibrate-cap":
-                session = load_active_calibration(self.runs_dir)
-                ok, reasons = validate_calibration_compatibility(session, geometry=geometry, excitation=exc)
-                if not ok:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Recalibrate empty pipe first: " + "; ".join(reasons)})
-                    return
-                _, cap_data = attach_cap_calibration(
-                    open_session=session,
-                    raw_audio=raw_2d,
-                    selected_mono=mono,
-                    schedule=schedule,
-                    sweep=sweep,
-                    audio_cfg=session.audio,
-                    det_cfg=DetectionConfig.for_geometry(session.geometry, webaudio=True),
-                    runs_dir=self.runs_dir,
-                    activate=True,
-                )
+                with _BRIDGE_WORK_LOCK:
+                    session = load_active_calibration(self.runs_dir)
+                    ok, reasons = validate_calibration_compatibility(
+                        session, audio_cfg=audio_cfg, geometry=geometry, excitation=exc
+                    )
+                    if not ok:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Recalibrate empty pipe first: " + "; ".join(reasons)})
+                        return
+                    _, cap_data = attach_cap_calibration(
+                        open_session=session,
+                        raw_audio=raw_2d,
+                        selected_mono=mono,
+                        schedule=schedule,
+                        sweep=sweep,
+                        audio_cfg=session.audio,
+                        det_cfg=DetectionConfig.for_geometry(session.geometry, webaudio=True),
+                        runs_dir=self.runs_dir,
+                        activate=True,
+                    )
                 self._send_json(HTTPStatus.OK, cap_data.to_dict())
                 return
 
             if route == "/api/scan":
-                session = load_active_calibration(self.runs_dir)
-                ok, reasons = validate_calibration_compatibility(
-                    session, geometry=geometry, excitation=exc
-                )
-                if not ok:
-                    self._send_json(
-                        HTTPStatus.BAD_REQUEST,
-                        {"error": "Recalibrate empty pipe first: " + "; ".join(reasons)},
+                with _BRIDGE_WORK_LOCK:
+                    session = load_active_calibration(self.runs_dir)
+                    ok, reasons = validate_calibration_compatibility(
+                        session, audio_cfg=audio_cfg, geometry=geometry, excitation=exc
                     )
-                    return
+                    if not ok:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"error": "Recalibrate empty pipe first: " + "; ".join(reasons)},
+                        )
+                        return
 
-                scan_det_cfg = DetectionConfig.for_geometry(session.geometry, webaudio=True)
-                segments = segment_continuous_recording(mono, schedule)
-                clip_flags = [
-                    bool(
-                        np.mean(np.abs(s.samples) >= scan_det_cfg.clip_threshold)
-                        > scan_det_cfg.max_clipping_fraction
+                    scan_det_cfg = DetectionConfig.for_geometry(geometry, webaudio=True)
+                    segments = segment_continuous_recording(mono, schedule)
+                    clip_flags = [
+                        bool(
+                            np.mean(np.abs(s.samples) >= scan_det_cfg.clip_threshold)
+                            > scan_det_cfg.max_clipping_fraction
+                        )
+                        for s in segments
+                    ]
+                    assert session.h_base is not None and session.baseline_mad is not None
+                    scan_agg, _ = process_sweep_segments(
+                        segments=segments,
+                        sweep=sweep,
+                        det_cfg=scan_det_cfg,
+                        ref_ir=session.h_base,
+                        window_post_s=session.window_post_s,
+                        window_pre_s=session.window_pre_s,
+                        clip_flags=clip_flags,
                     )
-                    for s in segments
-                ]
-                assert session.h_base is not None and session.baseline_mad is not None
-                scan_agg, _ = process_sweep_segments(
-                    segments=segments,
-                    sweep=sweep,
-                    det_cfg=scan_det_cfg,
-                    ref_ir=session.h_base,
-                    window_post_s=session.window_post_s,
-                    window_pre_s=session.window_pre_s,
-                    clip_flags=clip_flags,
-                )
-                scan_id = create_scan_id("live")
-                result = analyze_scan(
-                    scan_id=scan_id,
-                    mode="live",
-                    scan_agg=scan_agg,
-                    h_base=session.h_base,
-                    baseline_mad=session.baseline_mad,
-                    geometry=session.geometry,
-                    excitation=session.excitation,
-                    det_cfg=scan_det_cfg,
-                    calibration_valid=session.valid,
-                    t_cap_s=(
-                        session.cap.t_cap_s if (session.cap and session.cap.cap_valid) else None
-                    ),
-                    cap_reference_valid=bool(session.cap and session.cap.cap_valid),
-                    cap_peak_amplitude=(
-                        session.cap.cap_peak_amplitude
-                        if (session.cap and session.cap.cap_valid)
-                        else None
-                    ),
-                    raw_clipping_fraction=clip_frac,
-                    raw_is_silent=is_silent,
-                    extra_warnings=band_advisory(session.excitation, session.geometry),
-                )
-                scan_dir = self.runs_dir / "scans" / scan_id
-                plots = generate_all_scan_plots(result, session.geometry, session.excitation, scan_dir)
-                packet = build_ai_measurement_packet(result, session.geometry, session.excitation)
-                report = run_multimodal_diagnostics(
-                    packet=packet,
-                    image_paths=[plots["diagnostic_sheet"]],
-                    opt_in_external_upload=False,
-                )
-                save_scan_artifacts(
-                    self.runs_dir, result, session, raw_2d, report.to_dict(), plot_paths=plots
-                )
+                    scan_id = create_scan_id("live")
+                    result = analyze_scan(
+                        scan_id=scan_id,
+                        mode="live",
+                        scan_agg=scan_agg,
+                        h_base=session.h_base,
+                        baseline_mad=session.baseline_mad,
+                        geometry=geometry,
+                        excitation=session.excitation,
+                        det_cfg=scan_det_cfg,
+                        calibration_valid=session.valid,
+                        t_cap_s=(
+                            session.cap.t_cap_s if (session.cap and session.cap.cap_valid) else None
+                        ),
+                        cap_reference_valid=bool(session.cap and session.cap.cap_valid),
+                        cap_peak_amplitude=(
+                            session.cap.cap_peak_amplitude
+                            if (session.cap and session.cap.cap_valid)
+                            else None
+                        ),
+                        raw_clipping_fraction=clip_frac,
+                        raw_is_silent=is_silent,
+                        extra_warnings=band_advisory(session.excitation, geometry),
+                        baseline_temperature_c=session.geometry.temperature_c,
+                    )
+                    scan_dir = self.runs_dir / "scans" / scan_id
+                    plots = generate_all_scan_plots(result, geometry, session.excitation, scan_dir)
+                    packet = build_ai_measurement_packet(result, geometry, session.excitation)
+                    report = run_multimodal_diagnostics(
+                        packet=packet,
+                        image_paths=[plots["diagnostic_sheet"]],
+                        opt_in_external_upload=False,
+                    )
+                    save_scan_artifacts(
+                        self.runs_dir, result, session, raw_2d, report.to_dict(), plot_paths=plots
+                    )
                 self._send_json(
                     HTTPStatus.OK,
                     {"measurement": packet, "diagnostics": report.to_dict()},

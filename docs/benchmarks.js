@@ -38,8 +38,8 @@
   const benchmarkGroups = [
     { id: "control", label: "Empty controls", status: "No detectable anomaly" },
     { id: "interior", label: "Interior obstructions", status: "Anomaly detected" },
-    { id: "near", label: "Near-end tests", status: "No detectable anomaly" },
-    { id: "far", label: "Far-end tests", status: "No detectable anomaly" },
+    { id: "near", label: "Near-end tests", status: "Anomaly suspected" },
+    { id: "far", label: "Far-end tests", status: "Anomaly suspected" },
     { id: "fault", label: "Fault captures", status: "Inconclusive" },
   ];
 

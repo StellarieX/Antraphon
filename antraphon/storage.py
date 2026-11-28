@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 import zipfile
 from datetime import datetime, timezone
@@ -133,16 +134,32 @@ def load_scan_curves(scan_dir: Path) -> dict[str, Any] | None:
         }
 
 
-def load_verification_log(runs_dir: Path) -> list[dict[str, Any]]:
-    """Load persisted blind-verification trial entries."""
-    log_path = runs_dir / "verification_log.json"
+_VERIFICATION_LOG_LOCK = threading.Lock()
+
+
+def _read_verification_log_safe(log_path: Path, backup_on_corrupt: bool = False) -> list[dict[str, Any]]:
     if not log_path.is_file():
         return []
     try:
         raw = json.loads(log_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or not isinstance(raw.get("trials", []), list):
+            raise ValueError("Invalid verification_log.json schema.")
         return list(raw.get("trials", []))
     except Exception:
+        if backup_on_corrupt and log_path.is_file():
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            backup = log_path.with_name(f"verification_log.corrupt.{stamp}.json")
+            try:
+                log_path.replace(backup)
+            except OSError:
+                pass
         return []
+
+
+def load_verification_log(runs_dir: Path) -> list[dict[str, Any]]:
+    """Load persisted blind-verification trial entries."""
+    with _VERIFICATION_LOG_LOCK:
+        return _read_verification_log_safe(runs_dir / "verification_log.json", backup_on_corrupt=False)
 
 
 def append_verification_trial(
@@ -155,25 +172,27 @@ def append_verification_trial(
     note: str = "",
 ) -> dict[str, Any]:
     """Append a blind verification trial with computed absolute error."""
-    trials = load_verification_log(runs_dir)
-    error_cm = (
-        round(abs(predicted_cm - actual_cm), 2)
-        if (predicted_cm is not None and actual_cm is not None)
-        else None
-    )
-    entry = {
-        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "scan_id": scan_id,
-        "dsp_status": dsp_status,
-        "predicted_cm": round(predicted_cm, 2) if predicted_cm is not None else None,
-        "actual_cm": round(actual_cm, 2) if actual_cm is not None else None,
-        "abs_error_cm": error_cm,
-        "occlusion_severity": occlusion_severity or "",
-        "note": note.strip(),
-    }
-    trials.append(entry)
-    atomic_write_json(runs_dir / "verification_log.json", {"trials": trials})
-    return entry
+    with _VERIFICATION_LOG_LOCK:
+        log_path = runs_dir / "verification_log.json"
+        trials = _read_verification_log_safe(log_path, backup_on_corrupt=True)
+        error_cm = (
+            round(abs(predicted_cm - actual_cm), 2)
+            if (predicted_cm is not None and actual_cm is not None)
+            else None
+        )
+        entry = {
+            "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "scan_id": scan_id,
+            "dsp_status": dsp_status,
+            "predicted_cm": round(predicted_cm, 2) if predicted_cm is not None else None,
+            "actual_cm": round(actual_cm, 2) if actual_cm is not None else None,
+            "abs_error_cm": error_cm,
+            "occlusion_severity": occlusion_severity or "",
+            "note": note.strip(),
+        }
+        trials.append(entry)
+        atomic_write_json(log_path, {"trials": trials})
+        return entry
 
 
 def replay_saved_scan(

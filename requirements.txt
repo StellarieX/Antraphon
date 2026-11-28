@@ -1,12 +1,11 @@
+# Core runtime dependencies (matches pyproject.toml [project].dependencies)
+# Optional extras: pip install -e ".[dev]" (pytest) or pip install -e ".[ai]" (openai, google-genai)
 numpy>=1.26,<3
 scipy>=1.13,<2
 matplotlib>=3.8,<4
 plotly>=5.20,<7
 sounddevice>=0.4.7,<1
 streamlit>=1.36,<2
-pytest>=8.0,<10
 python-dotenv>=1.0,<2
 segno>=1.6,<2
 cryptography>=42
-openai>=1.40,<4
-google-genai>=0.5,<2

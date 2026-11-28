@@ -152,6 +152,8 @@ class ExcitationConfig:
         safe_f_end = math.floor(min(geometry.plane_wave_limit_hz, 0.42 * sample_rate_hz))
         chosen_end = min(float(f_end_hz), safe_f_end) if f_end_hz is not None else min(8000.0, safe_f_end)
         chosen_start = float(f_start_hz) if f_start_hz is not None else min(1000.0, chosen_end / 2.0)
+        if chosen_start >= chosen_end:
+            chosen_start = max(20.0, min(chosen_end * 0.45, chosen_end - 100.0))
 
         if geometry.length_cm <= 75.0:
             return cls(

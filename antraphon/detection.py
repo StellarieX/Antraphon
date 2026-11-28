@@ -9,7 +9,12 @@ from typing import Any, Literal
 import numpy as np
 from scipy import signal
 
-from antraphon.config import DetectionConfig, ExcitationConfig, PipeGeometry
+from antraphon.config import (
+    DetectionConfig,
+    ExcitationConfig,
+    PipeGeometry,
+    speed_of_sound_m_s,
+)
 from antraphon.dsp import (
     AggregatedResponse,
     SpectralReflectogram,
@@ -308,6 +313,33 @@ def _evaluate_sweep_repeatability(
     return agreement, spread_cm
 
 
+def resample_baseline_for_temperature(
+    h_base: np.ndarray,
+    baseline_mad: np.ndarray,
+    time_s: np.ndarray,
+    baseline_temperature_c: float,
+    scan_temperature_c: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Warp positive-lag baseline echoes into the current temperature's arrival-time grid.
+
+    For a fixed reflector at physical distance x, arrival time scales inversely with
+    sound speed: t_base = t_scan * (c_scan / c_base). Negative and zero lags (direct
+    speaker-to-microphone coupling) remain anchored at t = 0.
+    """
+    if abs(float(scan_temperature_c) - float(baseline_temperature_c)) <= 0.05:
+        return h_base, baseline_mad
+
+    c_base = speed_of_sound_m_s(baseline_temperature_c)
+    c_scan = speed_of_sound_m_s(scan_temperature_c)
+    ratio = c_scan / max(c_base, 1e-6)
+
+    t = np.asarray(time_s, dtype=np.float64)
+    t_query = np.where(t > 0.0, t * ratio, t)
+    h_warped = np.interp(t_query, t, np.asarray(h_base, dtype=np.float64))
+    mad_warped = np.interp(t_query, t, np.asarray(baseline_mad, dtype=np.float64))
+    return h_warped, mad_warped
+
+
 def analyze_scan(
     scan_id: str,
     mode: Literal["live", "replay", "synthetic"],
@@ -325,6 +357,7 @@ def analyze_scan(
     raw_is_silent: bool = False,
     stream_flags: list[str] | None = None,
     extra_warnings: list[str] | None = None,
+    baseline_temperature_c: float | None = None,
 ) -> ScanAnalysisResult:
     """Run full differential reflectometry, quality gates, peak detection, and STFT mapping."""
     c = geometry.sound_speed_m_s
@@ -339,6 +372,15 @@ def analyze_scan(
     )
     t_anchor_cap = t_cap_s if use_cap_origin else None
     distance_cm = time_to_range_m(time_s, geometry, t_cap_s=t_anchor_cap, t_direct_s=0.0) * 100.0
+
+    if baseline_temperature_c is not None and abs(geometry.temperature_c - baseline_temperature_c) > 0.05:
+        h_base, baseline_mad = resample_baseline_for_temperature(
+            h_base=h_base,
+            baseline_mad=baseline_mad,
+            time_s=time_s,
+            baseline_temperature_c=baseline_temperature_c,
+            scan_temperature_c=geometry.temperature_c,
+        )
 
     h_scan = scan_agg.h_median
     h_delta = compute_differential(h_scan, h_base)
@@ -913,6 +955,8 @@ def fuse_bidirectional_scans(
 
     shadow_a = scan_a.get("far_end_shadowing_ratio")
     shadow_b = scan_b.get("far_end_shadowing_ratio")
+    occ_a = str(scan_a.get("occlusion_severity") or "")
+    occ_b = str(scan_b.get("occlusion_severity") or "")
     res_max = max(float(scan_a.get("nominal_resolution_cm", 4.5)), float(scan_b.get("nominal_resolution_cm", 4.5)))
 
     single_cov = 100.0 * max(0.0, far_a - near_a) / max(length_cm, 1e-6)
@@ -921,6 +965,9 @@ def fuse_bidirectional_scans(
 
     agreement_delta: float | None = None
     fused_locs: list[float] = []
+    suspected_a = status_a == "anomaly_suspected" or (shadow_a is not None and shadow_a >= 0.20)
+    suspected_b = status_b == "anomaly_suspected" or (shadow_b is not None and shadow_b >= 0.20)
+
     if status_a == "inconclusive" and status_b == "inconclusive":
         verdict: Literal[
             "cross_verified_single",
@@ -969,14 +1016,27 @@ def fuse_bidirectional_scans(
                 else ""
             )
             summary = f"Confirmed from End B at {chosen:.1f} cm (End-A coordinates){extra}."
-    elif (shadow_a is not None and shadow_a >= 0.20) or (shadow_b is not None and shadow_b >= 0.20):
+    elif suspected_a or suspected_b:
         verdict = "far_end_advisory"
         parts = []
-        if shadow_a is not None and shadow_a >= 0.20:
-            parts.append(f"End A saw {int(round(shadow_a * 100))}% attenuation near End B")
-        if shadow_b is not None and shadow_b >= 0.20:
-            parts.append(f"End B saw {int(round(shadow_b * 100))}% attenuation near End A")
-        summary = "No sharp internal peak in either scan, but far-end attenuation noted: " + "; ".join(parts) + "."
+        if suspected_a:
+            if shadow_a is not None and shadow_a >= 0.20:
+                parts.append(f"End A saw {int(round(shadow_a * 100))}% attenuation near End B")
+            else:
+                parts.append(f"End A flagged boundary advisory ({occ_a or 'anomaly_suspected'})")
+        if suspected_b:
+            if shadow_b is not None and shadow_b >= 0.20:
+                parts.append(f"End B saw {int(round(shadow_b * 100))}% attenuation near End A")
+            else:
+                parts.append(f"End B flagged boundary advisory ({occ_b or 'anomaly_suspected'})")
+        summary = "No sharp internal peak in either scan, but boundary change noted: " + "; ".join(parts) + "."
+    elif status_a == "inconclusive" or status_b == "inconclusive":
+        verdict = "inconclusive"
+        failed_end = "End A" if status_a == "inconclusive" else "End B"
+        summary = (
+            f"Incomplete bidirectional coverage: {failed_end} was inconclusive, so the full pipe "
+            f"cannot be declared clear ({dual_cov:.0f}% single-end coverage). Repeat {failed_end} to verify."
+        )
     else:
         verdict = "clear_both_ends"
         summary = (

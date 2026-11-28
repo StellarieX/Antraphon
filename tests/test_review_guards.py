@@ -1,16 +1,29 @@
-"""Checks for guarded excitation and live calibration reuse."""
+"""Checks for guarded excitation, fusion safety, temperature resampling, AI consistency, and persistence."""
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 import unittest
 
+import numpy as np
+
+from antraphon.audio import play_and_record
 from antraphon.calibration import CalibrationSession, validate_calibration_compatibility
-from antraphon.config import ExcitationConfig, PipeGeometry
+from antraphon.config import DetectionConfig, ExcitationConfig, PipeGeometry
+from antraphon.detection import analyze_scan, fuse_bidirectional_scans, resample_baseline_for_temperature
 from antraphon.diagnostics import run_multimodal_diagnostics
+from antraphon.dsp import process_sweep_segments
+from antraphon.excitation import build_playback_schedule, generate_excitation, segment_continuous_recording
 from antraphon.report import generate_inspection_report_html
-from antraphon.simulation import make_synthetic_audio_config
+from antraphon.simulation import (
+    SyntheticEcho,
+    SyntheticPipeScenario,
+    make_synthetic_audio_config,
+    synthesize_continuous_recording,
+)
+from antraphon.storage import append_verification_trial, load_verification_log
 
 
 class ReviewGuardTests(unittest.TestCase):
@@ -21,6 +34,13 @@ class ReviewGuardTests(unittest.TestCase):
         excitation.validate_for_geometry(pipe)
         with self.assertRaisesRegex(ValueError, "limit for this pipe"):
             ExcitationConfig(f_end_hz=4800).validate_for_geometry(pipe)
+
+        # Very wide 200 mm duct (plane_wave_limit ~ 812 Hz) with explicit 1000 Hz start must clamp cleanly
+        wide_duct = PipeGeometry(length_cm=300, inner_diameter_mm=200)
+        wide_exc = ExcitationConfig.for_geometry(wide_duct, f_start_hz=1000.0, f_end_hz=4800.0)
+        self.assertLess(wide_exc.f_start_hz, wide_exc.f_end_hz)
+        self.assertLessEqual(wide_exc.f_end_hz, wide_duct.plane_wave_limit_hz)
+        wide_exc.validate_for_geometry(wide_duct)
 
     def test_live_baseline_rejects_temperature_change_and_age(self) -> None:
         pipe = PipeGeometry(length_cm=50, inner_diameter_mm=25, temperature_c=25)
@@ -49,3 +69,155 @@ class ReviewGuardTests(unittest.TestCase):
             report = Path(directory) / "scan.html"
             generate_inspection_report_html(packet, diagnostics.to_dict(), None, report)
             self.assertIn("CHECK PIPE ENDS", report.read_text(encoding="utf-8"))
+
+    def test_fusion_never_reports_clear_both_ends_when_one_end_failed_or_suspected(self) -> None:
+        dist = np.linspace(0.0, 50.0, 200)
+        flat = np.full_like(dist, 0.001)
+        clear_scan = {
+            "length_cm": 50.0,
+            "distance_cm": dist,
+            "h_delta_envelope": flat,
+            "detection_threshold": 0.006,
+            "near_end_exclusion_cm": 9.0,
+            "far_end_start_cm": 43.2,
+            "dsp_status": "no_detectable_anomaly",
+            "estimated_location_cm": None,
+            "far_end_shadowing_ratio": 0.0,
+            "occlusion_severity": "Clear",
+            "nominal_resolution_cm": 4.56,
+        }
+        failed_scan = {**clear_scan, "dsp_status": "inconclusive"}
+        fused_fail = fuse_bidirectional_scans(failed_scan, clear_scan)
+        self.assertEqual(fused_fail.fusion_verdict, "inconclusive")
+        self.assertIn("End A", fused_fail.summary)
+
+        suspected_scan = {
+            **clear_scan,
+            "dsp_status": "anomaly_suspected",
+            "occlusion_severity": "Near-End Echo in Dead Zone (~6.1 cm)",
+        }
+        fused_susp = fuse_bidirectional_scans(suspected_scan, clear_scan)
+        self.assertEqual(fused_susp.fusion_verdict, "far_end_advisory")
+        self.assertIn("Near-End Echo", fused_susp.summary)
+
+        fused_clear = fuse_bidirectional_scans(clear_scan, clear_scan)
+        self.assertEqual(fused_clear.fusion_verdict, "clear_both_ends")
+
+    def test_temperature_resampling_eliminates_joint_echo_drift_false_alarm(self) -> None:
+        geom_base = PipeGeometry(length_cm=300.0, inner_diameter_mm=50.0, temperature_c=20.0)
+        geom_warm = PipeGeometry(length_cm=300.0, inner_diameter_mm=50.0, temperature_c=24.0)
+        exc = ExcitationConfig.for_geometry(geom_base, sample_rate_hz=48000, repetitions=5)
+        det = DetectionConfig.for_geometry(geom_base)
+        sweep = generate_excitation(exc)
+        sched = build_playback_schedule(sweep, repetitions=exc.repetitions, output_channels=1)
+        joints = [
+            SyntheticEcho(distance_cm=100.0, amplitude=0.14),
+            SyntheticEcho(distance_cm=200.0, amplitude=0.12),
+        ]
+        sim_base = synthesize_continuous_recording(
+            sweep=sweep,
+            schedule=sched,
+            scenario=SyntheticPipeScenario(
+                geometry=geom_base, obstructions=joints, noise_std=0.0005, seed=11
+            ),
+        )
+        sim_warm = synthesize_continuous_recording(
+            sweep=sweep,
+            schedule=sched,
+            scenario=SyntheticPipeScenario(
+                geometry=geom_warm, obstructions=joints, noise_std=0.0005, seed=12
+            ),
+        )
+        agg_base, _ = process_sweep_segments(
+            segment_continuous_recording(sim_base, sched),
+            sweep=sweep, det_cfg=det, ref_ir=None, window_post_s=0.045, window_pre_s=0.005,
+        )
+        agg_warm, _ = process_sweep_segments(
+            segment_continuous_recording(sim_warm, sched),
+            sweep=sweep, det_cfg=det, ref_ir=agg_base.h_median, window_post_s=0.045, window_pre_s=0.005,
+        )
+        # Without temperature resampling, the shifted joint echoes cause a false internal detection
+        uncompensated = analyze_scan(
+            scan_id="uncomp", mode="synthetic", scan_agg=agg_warm,
+            h_base=agg_base.h_median, baseline_mad=agg_base.mad,
+            geometry=geom_warm, excitation=exc, det_cfg=det,
+        )
+        self.assertEqual(uncompensated.dsp_status, "anomaly_detected")
+
+        # With temperature resampling, joint echoes cancel cleanly -> no false internal alarm
+        compensated = analyze_scan(
+            scan_id="comp", mode="synthetic", scan_agg=agg_warm,
+            h_base=agg_base.h_median, baseline_mad=agg_base.mad,
+            geometry=geom_warm, excitation=exc, det_cfg=det,
+            baseline_temperature_c=geom_base.temperature_c,
+        )
+        self.assertEqual(compensated.dsp_status, "no_detectable_anomaly")
+
+    def test_corrupt_verification_log_is_backed_up_before_append(self) -> None:
+        with TemporaryDirectory() as directory:
+            runs_dir = Path(directory)
+            log_path = runs_dir / "verification_log.json"
+            log_path.write_text("{corrupt json", encoding="utf-8")
+            self.assertEqual(load_verification_log(runs_dir), [])
+            append_verification_trial(runs_dir, "scan_1", "anomaly_detected", 20.0, 20.5)
+            backups = list(runs_dir.glob("verification_log.corrupt.*.json"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_text(encoding="utf-8"), "{corrupt json")
+            trials = load_verification_log(runs_dir)
+            self.assertEqual(len(trials), 1)
+            self.assertEqual(trials[0]["scan_id"], "scan_1")
+
+    def test_ai_consistency_guard_rejects_contradictory_and_leak_claims(self) -> None:
+        with TemporaryDirectory() as directory:
+            img = Path(directory) / "sheet.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n")
+            packet = {
+                "dsp_status": "anomaly_detected",
+                "estimated_location_cm": 20.2,
+                "validated_fault_classes": [],
+            }
+            contradictory = (
+                '{"summary": "The pipe is completely clear with no obstruction.", '
+                '"observations": ["Flat curve"], "possible_explanations": ["None"], '
+                '"limitations": ["None"], "recommended_next_test": "Done"}'
+            )
+            rep = run_multimodal_diagnostics(
+                packet=packet, image_paths=[img], opt_in_external_upload=True,
+                provider_caller=lambda _p, _imgs: contradictory,
+            )
+            self.assertEqual(rep.source, "offline_deterministic_fallback")
+            self.assertIn("contradicted", (rep.api_error or "").lower())
+
+            leak_claim = (
+                '{"summary": "Confirmed leak detected at 20.2 cm.", '
+                '"observations": ["Peak at 20.2 cm"], "possible_explanations": ["Active water leak"], '
+                '"limitations": ["None"], "recommended_next_test": "Patch pipe"}'
+            )
+            rep_leak = run_multimodal_diagnostics(
+                packet=packet, image_paths=[img], opt_in_external_upload=True,
+                provider_caller=lambda _p, _imgs: leak_claim,
+            )
+            self.assertEqual(rep_leak.source, "offline_deterministic_fallback")
+            self.assertIn("leak", (rep_leak.api_error or "").lower())
+
+    def test_play_and_record_timeout_stops_stalled_driver(self) -> None:
+        class StalledSD:
+            def __init__(self) -> None:
+                self.stopped = False
+
+            def playrec(self, buf, **kwargs):
+                return np.zeros((len(buf), 1), dtype=np.float32)
+
+            def wait(self) -> None:
+                time.sleep(2.0)
+
+            def stop(self) -> None:
+                self.stopped = True
+
+        sd = StalledSD()
+        audio_cfg = make_synthetic_audio_config()
+        pb = np.zeros((4800, 1), dtype=np.float32)
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            play_and_record(pb, audio_cfg, sd_module=sd, retry_fallback_on_duplex_error=False, timeout_s=0.1)
+        self.assertTrue(sd.stopped)
+

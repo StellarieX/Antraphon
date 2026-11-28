@@ -740,7 +740,11 @@ def _render_results() -> None:
                             length_val = float(pkt["pipe"]["length_cm"])
                             res_cm = float(pkt.get("nominal_resolution_cm", 4.5))
                             near_ex = float(cv.get("near_end_exclusion_cm", 9.0))
-                            far_st = length_val - max(6.0, 1.5 * res_cm)
+                            far_st = (
+                                float(cv["far_end_start_cm"])
+                                if cv.get("far_end_start_cm") is not None
+                                else (length_val - max(6.0, 1.5 * res_cm))
+                            )
                             return {
                                 "distance_cm": cv["distance_cm"],
                                 "h_delta_envelope": cv["h_delta_envelope"],
@@ -750,6 +754,7 @@ def _render_results() -> None:
                                 "length_cm": length_val,
                                 "estimated_location_cm": pkt.get("estimated_location_cm"),
                                 "dsp_status": pkt.get("dsp_status", "inconclusive"),
+                                "occlusion_severity": pkt.get("occlusion_severity"),
                                 "far_end_shadowing_ratio": pkt.get("far_end_shadowing_ratio"),
                                 "nominal_resolution_cm": res_cm,
                             }
@@ -1249,7 +1254,7 @@ def main() -> None:
                     scan_agg=scan_agg,
                     h_base=active_cal.h_base,
                     baseline_mad=active_cal.baseline_mad,
-                    geometry=active_cal.geometry,
+                    geometry=geometry,
                     excitation=active_cal.excitation,
                     det_cfg=scan_det_cfg,
                     calibration_valid=active_cal.valid,
@@ -1267,7 +1272,8 @@ def main() -> None:
                     raw_clipping_fraction=capture.clipping_fraction,
                     raw_is_silent=capture.is_silent,
                     stream_flags=capture.status_flags,
-                    extra_warnings=neg_warnings + band_advisory(active_cal.excitation, active_cal.geometry),
+                    extra_warnings=neg_warnings + band_advisory(active_cal.excitation, geometry),
+                    baseline_temperature_c=active_cal.geometry.temperature_c,
                 )
                 scan_dir = RUNS_DIR / "scans" / scan_id
                 plots = generate_all_scan_plots(result, active_cal.geometry, active_cal.excitation, scan_dir)

@@ -17,7 +17,7 @@
   <a href="#key-capabilities">DSP &amp; Architecture</a> •
   <a href="#dual-end-acoustic-fusion">Dual-End Fusion</a> •
   <a href="#quick-start">Quick Start</a> •
-  <a href="#automated-tests">28 Automated Tests</a>
+  <a href="#automated-tests">38 Automated Tests</a>
 </p>
 
 ---
@@ -49,11 +49,11 @@ Evaluated across **18 real hardware runs** on a **`50.0 cm × 25.0 mm` ID dry PV
 
 | Validation Category (Runs) | Real Physical Objects Tested | Deterministic Verdict | Observed Measurement (Repeatability Spread) | Relative Severity / Advisory | Direct Cancellation | Sweeps Kept |
 | :--- | :--- | :--- | :--- | :--- | :---: | :---: |
-| **Empty Controls (5 runs)** | Empty open pipe | `no_detectable_anomaly` | **`0 / 5` internal false positives** | `4/5 Clear` · `1/5 Far-End Change Noted` (`0.0%` drop) | `15.9 – 30.2 dB` | `5 / 5` |
-| **Near-End Dead Zone (2 runs)** | Plastic plug (`~3 cm`), dense block (`~5 cm`) | `no_detectable_anomaly` | **`95.5%` far-end attenuation** / **`15.5 σ`** @ `~6.1 cm` | **`CHECK NEAR END`** (Dead-Zone Disambiguation) | `12.3 – 14.3 dB` | `5 / 5` |
+| **Empty Controls (5 runs)** | Empty open pipe | `no_detectable_anomaly` (`4/5`) / `anomaly_suspected` (`1/5` exit drift) | **`0 / 5` internal false positives** | `4/5 Clear` · `1/5 Far-End Change Noted` (`0.0%` drop) | `15.9 – 30.2 dB` | `5 / 5` |
+| **Near-End Dead Zone (2 runs)** | Plastic plug (`~3 cm`), dense block (`~5 cm`) | `anomaly_suspected` | **`95.5%` far-end attenuation** / **`15.5 σ`** @ `~6.1 cm` | **`CHECK NEAR END`** (Dead-Zone Disambiguation) | `12.3 – 14.3 dB` | `5 / 5` |
 | **Interior Mid-Pipe (4 runs)** | Dense block near start; ballpoint pen (3 runs) | `anomaly_detected` | **`12.6 cm`**, **`13.7 cm`**, **`18.8 cm`** (`2.17 cm`), **`20.2 cm`** (`1.44 cm`) | **`Moderate (Partial)`** (`6.2 σ – 23.3 σ`) | `14.1 – 31.1 dB` | `5 / 5` |
 | **Low-Profile Interior (1 run)** | Thin fabric ID-card lanyard strap | `anomaly_detected` | **`29.2 cm`** (`0.36 cm` spread, `7.7 σ`) | **`Low (Minor Discontinuity)`** | **`40.84 dB`** | `5 / 5` |
-| **Far-End Exit Zone (3 runs)** | Pen near exit (`~40 cm`), ID strap + metal hook, pen at exit | `no_detectable_anomaly` | **`36.8%`** & **`41.0%`** far-end drop / `10.1 σ` exit diff | **`CHECK FAR END`** (Far-End Attenuation / Change) | `22.2 – 25.1 dB` | `5 / 5` |
+| **Far-End Exit Zone (3 runs)** | Pen near exit (`~40 cm`), ID strap + metal hook, pen at exit | `anomaly_suspected` | **`36.8%`** & **`41.0%`** far-end drop / `10.1 σ` exit diff | **`CHECK FAR END`** (Far-End Attenuation / Change) | `22.2 – 25.1 dB` | `5 / 5` |
 | **Fault Rejection Gates (3 runs)** | Shifted fixture, standing-wave ring (`8.7 dB`), Sweep-0 tap | `inconclusive` | `null` (honestly rejected, `0` false positives) | **`RETRY`** (`0/5` sweeps, `<12 dB` cancel, or `<5/5` agreement) | `Gated` | `0/5 – 5/5` |
 
 > **Methodology note:** Repeatability spread (`max−min` across sweeps) is reported separately from nominal spatial resolution (`4.56 cm`) and independently ruler-verified localization accuracy; see [docs/BENCHMARKS.md](docs/BENCHMARKS.md#4-scientific-boundaries--uncertainty-notes).
@@ -101,7 +101,7 @@ Single-ended acoustic reflectometry inherently has a near-end speaker-to-microph
 │   ├── diagnostics.py         # Structured AI measurement packet + optional vision adapter & offline fallback
 │   ├── simulation.py          # Deterministic seeded synthetic pipe simulator (for automated tests)
 │   └── storage.py             # Scan persistence, curves.npz, scorecard log, isolated replay & ZIP export
-├── tests/                     # 28 deterministic pytest unit & integration tests
+├── tests/                     # 38 deterministic pytest unit & integration tests
 ├── docs/
 │   ├── ARCHITECTURE.md        # DSP mathematics, noise estimation, Dual-End Fusion & safety boundaries
 │   ├── BENCHMARKS.md          # Complete 18-run empirical hardware benchmark ledger & methodology
@@ -221,7 +221,7 @@ Drop the ZIP into any multimodal frontier model for deep inspection without requ
 python -m pytest -q
 ```
 
-Runs **28 deterministic automated tests** without audio hardware, covering:
+Runs **38 deterministic automated tests** without audio hardware, covering:
 - `44.1 kHz` / `48 kHz` lag-to-distance & cap-anchored range conversion (no double standoff subtraction)
 - Farina ESS self-convolution zero-lag normalization & negative-lag 2nd/3rd harmonic separation
 - Fractional-delay alignment vs. integer alignment, positive-peak preference & true polarity-inversion rejection
