@@ -1,0 +1,128 @@
+"""Regenerate the website reflectogram with python -m docs.generate_echo_demo."""
+
+import json
+from pathlib import Path
+
+import numpy as np
+
+from antraphon.calibration import compute_window_post_s
+from antraphon.config import DetectionConfig, ExcitationConfig, PipeGeometry
+from antraphon.detection import analyze_scan
+from antraphon.dsp import AggregatedResponse, process_sweep_segments
+from antraphon.excitation import segment_continuous_recording
+from antraphon.simulation import (
+    SyntheticEcho,
+    SyntheticPipeScenario,
+    synthesize_continuous_recording,
+    synthesize_open_cap_scan_suite,
+)
+
+
+def main() -> None:
+    geometry = PipeGeometry(
+        length_cm=50, inner_diameter_mm=25, standoff_cm=0,
+        temperature_c=25, temperature_assumed=False,
+    )
+    excitation = ExcitationConfig.for_geometry(
+        geometry, f_start_hz=1000, f_end_hz=4800, amplitude_dbfs=-10,
+    )
+    settings = DetectionConfig.for_geometry(geometry, webaudio=True)
+    obstruction_cm = 26
+    sweep, schedule, baseline_audio, _, obstruction_audio = synthesize_open_cap_scan_suite(
+        geometry, excitation, obstruction_cm=obstruction_cm,
+        obstruction_amplitude=0.16, seed=950,
+    )
+    empty_audio = synthesize_continuous_recording(
+        sweep, schedule, SyntheticPipeScenario(
+            geometry, latency_ms=19.3, far_end_amplitude=-0.10, noise_std=0.035, seed=951,
+        ),
+    )
+
+    # An independent capture with excessive input gain and a near-end coupling echo.
+    clipped_audio = synthesize_continuous_recording(
+        sweep, schedule, SyntheticPipeScenario(
+            geometry, direct_amplitude=3.09, latency_ms=19.3, far_end_amplitude=-0.10,
+            obstructions=[SyntheticEcho(5, 0.05, "near-end coupling reflection")],
+            noise_std=0.002, hard_clip_limit=1.0, seed=953,
+        ),
+    )
+
+    window_post_s = compute_window_post_s(geometry)
+
+    def aggregate(recording: np.ndarray, reference: np.ndarray | None = None) -> AggregatedResponse:
+        segments = segment_continuous_recording(recording, schedule)
+        clipped_segments = [
+            np.mean(np.abs(segment.samples) >= settings.clip_threshold)
+            > settings.max_clipping_fraction
+            for segment in segments
+        ]
+        response, _ = process_sweep_segments(
+            segments, sweep, settings, ref_ir=reference, window_post_s=window_post_s,
+            clip_flags=clipped_segments,
+        )
+        return response
+
+    baseline = aggregate(baseline_audio)
+    if len(baseline.kept_indices) < settings.min_valid_sweeps:
+        raise RuntimeError("The simulated empty-pipe baseline could not be aligned.")
+
+    spacing_cm = 0.25
+    distances = np.linspace(
+        0, geometry.length_cm, round(geometry.length_cm / spacing_cm) + 1,
+    )
+    tracks = {}
+    for key, recording, expected in (
+        ("empty", empty_audio, "no_detectable_anomaly"),
+        ("obstruction", obstruction_audio, "anomaly_detected"),
+        ("clipped", clipped_audio, "inconclusive"),
+    ):
+        response = aggregate(recording, baseline.h_median)
+        clipping = float(np.mean(np.abs(recording) >= settings.clip_threshold))
+        result = analyze_scan(
+            key, "synthetic", response, baseline.h_median, baseline.mad,
+            geometry, excitation, settings, raw_clipping_fraction=clipping,
+        )
+        if result.dsp_status != expected:
+            raise RuntimeError(f"{key} returned {result.dsp_status}, expected {expected}.")
+        ratios = result.h_delta_envelope / result.detection_threshold
+        interior = (
+            (result.distance_cm >= result.near_end_exclusion_cm)
+            & (result.distance_cm <= result.far_end_start_cm)
+        )
+        primary = next(
+            (peak for peak in result.candidate_peaks if peak.label == "primary_internal_candidate"),
+            None,
+        )
+        tracks[key] = {
+            "status": result.dsp_status,
+            "locationCm": result.estimated_location_cm,
+            "keptSweepIndices": response.kept_indices,
+            "totalSweeps": len(response.aligned_sweeps),
+            "agreementFraction": primary.sweep_agreement_fraction if primary else None,
+            "interiorPeakRatio": round(float(ratios[interior].max()), 3),
+            "clippingPercent": round(clipping * 100, 3),
+            "ratios": np.interp(distances, result.distance_cm, ratios).round(4).tolist(),
+        }
+
+    dataset = {
+        "lengthCm": geometry.length_cm,
+        "stepCm": spacing_cm,
+        "nearEndCm": round(result.near_end_exclusion_cm, 4),
+        "farEndStartCm": round(result.far_end_start_cm, 4),
+        "soundSpeedMps": geometry.sound_speed_m_s,
+        "obstructionInputCm": obstruction_cm,
+        "sweepCount": excitation.repetitions,
+        "sampleRateHz": excitation.sample_rate_hz,
+        "traces": tracks,
+    }
+    output = Path(__file__).with_name("echo-demo-data.js")
+    output.write_text(
+        "// Generated by python -m docs.generate_echo_demo from Antraphon's synthetic DSP.\n"
+        f"const reflectogramDemo = {json.dumps(dataset, indent=2, allow_nan=False)};\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+if __name__ == "__main__":
+    main()

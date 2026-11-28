@@ -120,6 +120,22 @@ Single-ended acoustic reflectometry inherently has a near-end speaker-to-microph
 
 ---
 
+## Product Website
+
+The [product site](docs/index.html) includes an interactive scan walkthrough and an explorer for the 18 hardware benchmark runs. Serve it locally from the project root:
+
+```bash
+python -m http.server 8000 --bind 127.0.0.1 --directory docs
+```
+
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in a browser.
+
+After installing the project dependencies, run `python -m docs.generate_echo_demo` from the repository root to regenerate the website’s reflectogram from Antraphon’s deterministic simulator and DSP.
+
+### Deploy the product site on Vercel
+
+Import [Paras-PB/Antraphon](https://github.com/Paras-PB/Antraphon) in Vercel and keep the **Root Directory** at the repository root. [vercel.json](vercel.json) serves the static site from `docs/` and skips the install and build steps. The Streamlit instrument runs locally for audio capture.
+
 ## Quick Start
 
 ### macOS / Linux
