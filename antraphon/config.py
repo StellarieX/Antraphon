@@ -247,7 +247,7 @@ class DetectionConfig:
     max_clipping_fraction: float = 0.001
     clip_threshold: float = 0.99
     min_direct_snr_db: float = 12.0
-    min_cancellation_db: float = 8.0
+    min_cancellation_db: float = 12.0
     target_cancellation_db: float = 18.0
     gain_bounds: tuple[float, float] = (0.5, 2.0)
     max_alignment_shift_ms: float = 40.0

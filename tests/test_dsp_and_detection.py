@@ -755,6 +755,34 @@ def test_bidirectional_fusion_cross_verifies_and_recovers_far_end() -> None:
     assert "37%" in fused_far.summary
 
 
+def test_standing_wave_plateau_rejected_as_inconclusive() -> None:
+    """Verify a non-localized pipe-wide standing-wave plateau never fabricates an obstruction."""
+    geom = PipeGeometry(length_cm=50.0, inner_diameter_mm=25.0, temperature_c=25.0)
+    exc = ExcitationConfig.for_geometry(geom, sample_rate_hz=48000, f_start_hz=1000.0, f_end_hz=4800.0, repetitions=5)
+    det_cfg = DetectionConfig.for_geometry(geom)
+    sweep = generate_excitation(exc)
+    sched = build_playback_schedule(sweep, repetitions=exc.repetitions, output_channels=1)
+    y_open = synthesize_continuous_recording(
+        sweep, sched, SyntheticPipeScenario(geometry=geom, far_end_amplitude=-0.12, noise_std=0.0005, seed=1201)
+    )
+    open_agg, _ = process_sweep_segments(segment_continuous_recording(y_open, sched), sweep, det_cfg)
+    # Inject a uniform 1.8 kHz standing wave well above detection threshold across the pipe interior
+    t = open_agg.time_s
+    standing = 0.04 * np.sin(2.0 * np.pi * 1800.0 * t) * ((t > 0.0004) & (t < 0.0028))
+    bad_agg = type(open_agg)(
+        **{**open_agg.__dict__, "h_median": open_agg.h_median + standing}
+    )
+    res = analyze_scan(
+        scan_id="standing_wave_test", mode="synthetic", scan_agg=bad_agg,
+        h_base=open_agg.h_median, baseline_mad=open_agg.mad,
+        geometry=geom, excitation=exc, det_cfg=det_cfg,
+    )
+    assert res.dsp_status == "inconclusive"
+    assert res.estimated_location_cm is None
+    assert any("standing-wave" in w.lower() for w in res.warnings)
+
+
+
 
 
 

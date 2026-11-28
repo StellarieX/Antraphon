@@ -147,6 +147,7 @@ def annotate_reverberation_multiples(
     primary_distance_cm: float,
     geometry: PipeGeometry,
     tolerance_cm: float,
+    primary_amplitude: float | None = None,
 ) -> None:
     """Annotate secondary internal peaks consistent with k=2,3 round-trip multiples.
 
@@ -155,7 +156,9 @@ def annotate_reverberation_multiples(
       - p = -S (upstream standoff mouth, when S > 0): x_k = -S + k * (x1 + S)
         e.g. for k = 2: x_2 = 2 * x1 + S.
 
-    Preserves all measured candidate data; never deletes peaks or confirms a second fault.
+    Requires secondary amplitude <= 75% of primary amplitude when provided so
+    equal-strength real reflections (e.g., extended object back edge) are not
+    misclassified as attenuated round-trip reverberations.
     """
     planes_cm: list[tuple[str, float]] = [("test_pipe_entrance", 0.0)]
     if geometry.standoff_cm > 1e-3:
@@ -164,6 +167,8 @@ def annotate_reverberation_multiples(
     x1 = float(primary_distance_cm)
     for cand in internal_candidates:
         if abs(cand.distance_cm - x1) < 1e-6:
+            continue
+        if primary_amplitude is not None and cand.envelope_amplitude > 0.75 * primary_amplitude:
             continue
         matches: list[str] = []
         for plane_name, p_cm in planes_cm:
@@ -465,6 +470,16 @@ def analyze_scan(
             f"No resolvable internal pipe window between near-end exclusion ({near_end_excl_cm:.1f} cm) "
             f"and far-end margin ({far_end_start_cm:.1f} cm)."
         )
+    # Guard against pipe-wide non-localized standing-wave/resonance plateaus (e.g. sealed mouth)
+    if np.any(internal_mask):
+        int_env = h_delta_env[internal_mask]
+        int_max = float(np.max(int_env))
+        int_med = float(np.median(int_env))
+        if int_max > 0.0 and int_med >= 0.85 * detection_threshold and (int_med / int_max) >= 0.78:
+            inconclusive_reasons.append(
+                f"Non-localized standing-wave plateau across pipe interior (median/max={int_med / int_max:.2f}); "
+                "leave an unsealed ~5 mm air gap at pipe mouth, stabilize coupling, and retry."
+            )
 
     if inconclusive_reasons:
         warnings.extend(inconclusive_reasons)
@@ -497,13 +512,16 @@ def analyze_scan(
         )
 
     # Peak detection on differential envelope across [0, L + far_end_margin]
+    # Bounded wlen (~6x nominal resolution) enforces local prominence so flat plateaus do not masquerade as peaks
     min_sep_samples = max(2, int(round((0.8 * nominal_resolution_cm) / max(sample_spacing_cm, 1e-4))))
+    local_prom_wlen = max(15, int(round((6.0 * nominal_resolution_cm) / max(sample_spacing_cm, 1e-4))))
     min_prominence = max(det_cfg.min_prominence_sigma * noise_sigma, 0.5 * detection_threshold)
     peak_indices, props = signal.find_peaks(
         h_delta_env,
         height=detection_threshold,
         prominence=min_prominence,
         distance=min_sep_samples,
+        wlen=local_prom_wlen,
     )
 
     # Suppress band-limited ringing sidelobes flanking much taller main reflections
@@ -618,6 +636,7 @@ def analyze_scan(
             primary_distance_cm=primary.distance_cm,
             geometry=geometry,
             tolerance_cm=reverb_tol_cm,
+            primary_amplitude=primary.envelope_amplitude,
         )
         if far_end_candidates:
             warnings.append(
