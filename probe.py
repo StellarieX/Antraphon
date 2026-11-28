@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import sys
 from pathlib import Path
@@ -24,6 +25,7 @@ from antraphon.calibration import (
     build_open_calibration,
     load_active_calibration,
     resolve_live_devices_for_session,
+    validate_calibration_compatibility,
 )
 from antraphon.config import DetectionConfig, ExcitationConfig, PipeGeometry
 from antraphon.detection import analyze_scan
@@ -121,15 +123,19 @@ def cmd_record(args: argparse.Namespace) -> int:
         output_id=args.output_id,
         prefer_exclusive=args.exclusive,
     )
-    exc = ExcitationConfig(
-        method=args.method,
-        sample_rate_hz=audio_cfg.sample_rate_hz,
-        f_start_hz=args.f_start,
-        f_end_hz=args.f_end,
+    exc = replace(
+        ExcitationConfig.for_geometry(
+            geometry=geometry,
+            method=args.method,
+            sample_rate_hz=audio_cfg.sample_rate_hz,
+            f_start_hz=args.f_start,
+            f_end_hz=args.f_end,
+            repetitions=args.repetitions,
+            amplitude_dbfs=args.amplitude_dbfs,
+        ),
         duration_s=args.duration,
-        repetitions=args.repetitions,
-        amplitude_dbfs=args.amplitude_dbfs,
     )
+    exc.validate_for_geometry(geometry)
     sweep = generate_excitation(exc)
     schedule = build_playback_schedule(
         sweep,
@@ -257,12 +263,15 @@ def cmd_scan(args: argparse.Namespace) -> int:
     runs_dir = Path(args.runs_dir)
     session = load_active_calibration(runs_dir)
     ok, reasons = resolve_live_devices_for_session(session)
+    if ok and getattr(args, "temp_c", None) is not None:
+        current = replace(session.geometry, temperature_c=args.temp_c, temperature_assumed=False)
+        ok, reasons = validate_calibration_compatibility(session, geometry=current)
     if not ok:
         print(
             json.dumps(
                 {
                     "dsp_status": "inconclusive",
-                    "error": "Active calibration incompatible with current devices; recalibrate.",
+                    "error": "Active calibration is incompatible. Recalibrate the empty pipe.",
                     "reasons": reasons,
                 },
                 indent=2,
@@ -510,6 +519,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap.set_defaults(func=cmd_calibrate_cap)
 
     p_scan = sub.add_parser("scan", help="Run live pipe scan against active calibration.")
+    p_scan.add_argument("--temp-c", type=float, help="Current pipe air temperature in degrees Celsius.")
     p_scan.add_argument("--enable-ai", action="store_true", help="Opt in to sending PNG+JSON to configured AI API.")
     p_scan.add_argument("--export-zip", action="store_true", help="Export scan bundle ZIP.")
     p_scan.set_defaults(func=cmd_scan)

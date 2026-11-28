@@ -178,10 +178,10 @@ def band_advisory(config: ExcitationConfig, geometry: PipeGeometry) -> list[str]
     """Check excitation band against duct cutoff, Nyquist, and nominal range resolution."""
     warnings: list[str] = []
     f_cutoff = geometry.first_mode_cutoff_hz
-    safe_cutoff = 0.85 * f_cutoff
+    safe_cutoff = geometry.plane_wave_limit_hz
     if config.f_end_hz > safe_cutoff:
         warnings.append(
-            f"Sweep upper frequency ({config.f_end_hz:.0f} Hz) exceeds 85% of first higher-order "
+            f"Sweep upper frequency ({config.f_end_hz:.0f} Hz) exceeds 80% of first higher-order "
             f"duct mode cutoff ({f_cutoff:.0f} Hz for D={geometry.inner_diameter_mm:.1f} mm); "
             "1D plane-wave assumptions may degrade."
         )

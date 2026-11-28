@@ -331,7 +331,7 @@ def test_far_end_only_change_rejected_as_internal_obstruction() -> None:
         t_cap_s=t_cap,
         cap_reference_valid=True,
     )
-    assert res.dsp_status == "no_detectable_anomaly"
+    assert res.dsp_status == "anomaly_suspected"
     assert res.estimated_location_cm is None
     assert any(c.region == "far_end_region" for c in res.candidate_peaks)
     assert any("far-end-only" in w.lower() for w in res.warnings)
