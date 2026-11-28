@@ -30,7 +30,7 @@ In a **~2.2-second acoustic acquisition after calibration**, ANTRAPHON transmits
 
 ### Core Engineering Principles
 - **Deterministic Offline-First Edge Signal Processing:** All excitation synthesis, deconvolution, fractional alignment, signal-free noise estimation, peak validation, far-end shadowing, near-end dead-zone disambiguation, and dual-end fusion execute 100% locally with zero cloud dependencies.
-- **Uncertainty-Aware Reliability Gates:** Every scan outputs an explicit deterministic status (`anomaly_detected`, `no_detectable_anomaly`, or `inconclusive`), backed by a `12.0 dB` direct-cancellation floor, `5/5` WebAudio sweep agreement, standing-wave plateau rejection, and always-on **`CHECK NEAR END` / `CHECK FAR END`** advisories for boundary obstructions.
+- **Uncertainty-Aware Reliability Gates:** A scan reports `anomaly_detected`, `anomaly_suspected`, `no_detectable_anomaly`, or `inconclusive`. Boundary evidence uses `anomaly_suspected` and withholds the distance estimate. A quality-gate failure uses `inconclusive`.
 - **Evidence-Constrained Multimodal AI-Ready Workflow:** Exported diagnostic bundles (`ai_packet.json`, 3-panel `diagnostic_sheet.png`, `pipe_schematic.png`, `raw.wav`, `inspection_report.html`, and `FRONTIER_AI_PROMPT.txt`) keep deterministic DSP measurements strictly authoritative while enabling physics-grounded external multimodal interpretation.
 
 ---
@@ -166,13 +166,15 @@ pip install -r requirements.txt
 Start both the local diagnostic console and the HTTPS mobile sensor bridge:
 ```bash
 python -m streamlit run app.py --server.port 8501
-python phone_bridge.py --port 8502
+python phone_bridge.py --host YOUR_LAPTOP_IP --port 8502
 ```
-1. Open `http://localhost:8501` on your laptop and scan the displayed QR code on your smartphone (same Wi-Fi or Personal Hotspot) to open `https://<LAN_IP>:8502`.
+1. Replace `YOUR_LAPTOP_IP` with the laptop's IPv4 address on a network it shares with the phone. Use a personal hotspot if campus Wi-Fi isolates devices. Open `http://localhost:8501` on the laptop and scan the current private pairing QR code. The phone needs to trust the bridge certificate in `runs/.certs/phone_server.crt`. Trust the replacement certificate if the address changes or the bridge renews it.
 2. Rest the smartphone and dry open pipe (`50 cm × 25 mm` default) on a flat surface (`~5 mm` gap) and tap **Check Coupling Quality** (`> 25 dB` SNR, zero clipping).
 3. Tap **1. Calibrate Empty Pipe** (optionally hold a flat rigid card/book over the far end and tap **Attach Far-End Rigid Cap Anchor**).
 4. Insert an obstruction and tap **2. Scan Pipe** — the **Acoustic X-Ray**, **Differential Reflectogram**, **3-Panel Diagnostic Sheet**, and **Summary & Export** update live on the laptop.
 5. For near-end or far-end obstructions (or cross-verification), scan from the opposite end and open the **Dual-End Fusion** tab.
+
+For live scans, the sweep end is limited to 80% of the first higher-order cutoff for the entered diameter. A narrower usable band reduces nominal spatial resolution. Recalibrate when the current temperature differs by 2 °C or more or the baseline is older than 24 hours. For CLI scans, pass `--temp-c` with the current pipe-air temperature.
 
 ### 2. CLI Hardware Validation & Offline Replay
 ```bash
@@ -234,7 +236,7 @@ Runs **28 deterministic automated tests** without audio hardware, covering:
 ## Target Applications & Scientific Scope
 
 - **Target Domains:** Residential & municipal plumbing blockage triage, HVAC ductwork inspection, underground/wall-embedded electrical conduit screening, industrial pneumatic & dry gas lines, and pre-excavation localization.
-- **Current Scope:** Dry, air-filled straight pipes/ducts; single or dual-end obstruction localization outside extreme end-cap coupling regions; empirical occlusion severity (`Low` / `Moderate` / `High` / `Far-End Attenuation`); conservative quality gating.
+- **Current Scope:** Bench evidence comes from one 50 cm × 25 mm dry PVC pipe. Localization accuracy, cross-session repeatability, other diameters, and installed networks need separate validation. Sweep spread measures within-capture repeatability. The occlusion labels describe acoustic evidence, with blockage area still to be calibrated.
 - **Explicit Boundaries:** Not certified for industrial metrology, hairline wall cracks, liquid-filled pipes, or uncalibrated material/leak classification. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [STATUS.md](STATUS.md).
 
 ---

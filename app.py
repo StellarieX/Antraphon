@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import io
 import json
-import socket
 from pathlib import Path
 from typing import Any
 
@@ -85,15 +84,6 @@ def _init_state() -> None:
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
-
-
-def _detect_lan_ip() -> str:
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("8.8.8.8", 80))
-            return str(s.getsockname()[0])
-    except OSError:
-        return "127.0.0.1"
 
 
 def _qr_svg_data_uri(url: str) -> str:
@@ -220,12 +210,19 @@ def _check_and_sync_latest_scan() -> bool:
 
 
 def _render_iphone_companion_panel() -> None:
-    lan_ip = _detect_lan_ip()
-    phone_url = f"https://{lan_ip}:8502"
-    qr_uri = _qr_svg_data_uri(phone_url)
     has_result = st.session_state.get("last_result") is not None
 
     with st.expander("Use iPhone as Speaker + Mic (QR Code & Live Mirror)", expanded=not has_result):
+        if st.get_option("server.address") not in ("127.0.0.1", "::1", "localhost"):
+            st.info("Open the console on a loopback-only Streamlit server to view the pairing QR code.")
+            return
+        try:
+            pairing = json.loads((RUNS_DIR / ".phone-pairing.json").read_text(encoding="utf-8"))
+            phone_url = pairing["url"]
+            qr_uri = _qr_svg_data_uri(f"{phone_url}/#token={pairing['token']}")
+        except (OSError, ValueError, KeyError, TypeError):
+            st.info("Start the phone bridge with --host set to the laptop's hotspot or Wi-Fi IPv4 address, then refresh.")
+            return
         q_col, info_col = st.columns([1.0, 2.6], vertical_alignment="center")
         with q_col:
             st.markdown(
@@ -237,7 +234,7 @@ def _render_iphone_companion_panel() -> None:
         with info_col:
             st.markdown(f"**Scan with iPhone Camera** -> `{phone_url}`")
             st.caption(
-                "1. Open in iPhone Safari (tap *Show Details -> Visit this website* once).  \n"
+                "1. Use the current QR code and a trusted HTTPS certificate in Safari.  \n"
                 "2. Hold the iPhone speaker & mic next to the open 25 mm pipe end and tap **Calibrate** -> **Scan**.  \n"
                 "3. Results mirror automatically onto this MacBook screen."
             )
@@ -567,9 +564,10 @@ def _render_results() -> None:
 
     # Authoritative DSP Result Banner
     occ_txt = result.occlusion_severity or ""
-    near_advisory = result.dsp_status == "no_detectable_anomaly" and occ_txt.startswith("Near-End")
+    boundary_status = result.dsp_status in ("anomaly_suspected", "no_detectable_anomaly")
+    near_advisory = boundary_status and occ_txt.startswith("Near-End")
     far_advisory = (
-        result.dsp_status == "no_detectable_anomaly"
+        boundary_status
         and not near_advisory
         and (
             (result.far_end_shadowing_ratio is not None and result.far_end_shadowing_ratio >= 0.20)
@@ -588,6 +586,10 @@ def _render_results() -> None:
         banner_cls = "inconclusive"
         title = "No Internal Peak — Far-End Attenuation Noted"
         value_txt = "CHECK FAR END"
+    elif result.dsp_status == "anomaly_suspected":
+        banner_cls = "inconclusive"
+        title = "Possible Boundary Change"
+        value_txt = "CHECK PIPE ENDS"
     elif result.dsp_status == "no_detectable_anomaly":
         banner_cls = "clear"
         title = "No Detectable Internal Anomaly"
@@ -1169,7 +1171,7 @@ def main() -> None:
     if cal_clicked:
         st.session_state["scan_in_progress"] = True
         try:
-            exc_cfg.validate()
+            exc_cfg.validate_for_geometry(geometry)
             with st.spinner("Capturing empty-pipe acoustic baseline..."):
                 sweep = generate_excitation(exc_cfg)
                 schedule = build_playback_schedule(

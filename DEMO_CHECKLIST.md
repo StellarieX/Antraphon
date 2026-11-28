@@ -7,7 +7,7 @@
 - [ ] Measure actual dry PVC pipe length $L$ (cm) and inner diameter $D$ (mm) with a ruler/caliper (default bench setup: `50 cm × 25 mm ID`, `25 °C`).
 - [ ] Stabilize both the smartphone/laptop and the pipe on a flat desk using a cardboard cradle, guide books, or tape marks so the `~5 mm` mouth gap does not shift between calibration and scan.
 - [ ] **Smartphone Full-Duplex Mode (Recommended):**
-  - [ ] Start `python -m streamlit run app.py --server.port 8501` and `python phone_bridge.py --port 8502`.
+  - [ ] Start `python -m streamlit run app.py --server.port 8501` and `python phone_bridge.py --host YOUR_LAPTOP_IP --port 8502`. Use the laptop's IPv4 address on the shared network and open the current desktop pairing QR code.
   - [ ] Open `http://localhost:8501` on the laptop and scan the QR code in Safari (`https://<LAN_IP>:8502`, same Wi-Fi or Personal Hotspot).
   - [ ] Set phone media volume to `50–70%` and tap **Check Coupling Quality (1s)** → confirm `GOOD`, SNR `>= 25 dB`, and `0%` clipping.
 - [ ] **Native Laptop Mode (Windows WASAPI / macOS Core Audio):**

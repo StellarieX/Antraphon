@@ -282,7 +282,7 @@ Inspect ALL files inside the ZIP together:
 - diagnostic_sheet.png & pipe_schematic.png (signed reflectogram, differential envelope vs threshold, distance-frequency STFT)
 
 Strict Physics & Honesty Rules:
-1. Treat `dsp_status`, `estimated_location_cm`, `repeatability_spread_cm`, `occlusion_severity`, and `far_end_shadowing_ratio` in `ai_packet.json` as authoritative. Never override an `inconclusive` or `no_detectable_anomaly` status with a guessed location.
+1. Treat `dsp_status`, `estimated_location_cm`, `repeatability_spread_cm`, `occlusion_severity`, and `far_end_shadowing_ratio` in `ai_packet.json` as authoritative. Report a location only when `anomaly_detected` includes a DSP estimate. Explain `anomaly_suspected` as a boundary advisory requiring verification.
 2. Never claim a confirmed leak, crack, corrosion, or material type unless listed in `validated_fault_classes`.
 3. Account for the near-end dead zone (`near_end_exclusion_cm`), far-end open-pipe reflection, possible reverberation multiples (`possible_reverberation_multiple`), and STFT spatial footprint (`~11.5 cm`, magnitude only).
 4. Do not invent confidence percentages or exact blockage dimensions beyond the measured data.

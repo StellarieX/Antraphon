@@ -7,5 +7,6 @@ streamlit>=1.36,<2
 pytest>=8.0,<10
 python-dotenv>=1.0,<2
 segno>=1.6,<2
+cryptography>=42
 openai>=1.40,<4
 google-genai>=0.5,<2
