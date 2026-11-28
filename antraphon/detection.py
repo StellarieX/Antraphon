@@ -744,14 +744,31 @@ def analyze_scan(
     if far_shadowing is not None:
         quality_metrics["far_end_shadowing_ratio"] = round(far_shadowing, 3)
 
-    # Far-end-only differential change or significant far-end attenuation: reject as internal peak, flag clearly
-    if far_end_candidates:
-        warnings.append(
-            "Far-end-only differential change observed without a credible internal reflection; "
-            "possible obstruction near the far end or termination change (scan from opposite end to verify)."
-        )
-    if far_shadowing is not None and far_shadowing >= 0.20:
+    near_end_candidates = [c for c in all_candidates if c.region == "near_end_excluded"]
+    strong_near = max(near_end_candidates, key=lambda c: c.snr_sigma) if near_end_candidates else None
+
+    # Disambiguate near-end dead-zone blockages vs far-end attenuation/termination changes
+    if strong_near is not None and strong_near.snr_sigma >= 10.0 and far_shadowing is not None and far_shadowing >= 0.50:
         pct = int(round(far_shadowing * 100.0))
+        warnings.append(
+            f"Strong echo inside near-end dead zone (~{strong_near.distance_cm:.1f} cm, {strong_near.snr_sigma:.1f} σ) "
+            f"combined with {pct}% far-end blackout: likely substantial blockage near the pipe entrance "
+            "(scan from the opposite pipe end to localize cleanly)."
+        )
+        occlusion_note = f"Near-End Blockage Suspected ({pct}% Shadowing)"
+    elif strong_near is not None and strong_near.snr_sigma >= 12.0 and scan_agg.median_cancellation_db >= 14.0:
+        warnings.append(
+            f"Strong reflection inside near-end dead zone (~{strong_near.distance_cm:.1f} cm, {strong_near.snr_sigma:.1f} σ) "
+            "with no confirmed peak in the 9–43 cm window; scan from the opposite pipe end to confirm."
+        )
+        occlusion_note = f"Near-End Echo in Dead Zone (~{strong_near.distance_cm:.1f} cm)"
+    elif far_shadowing is not None and far_shadowing >= 0.20:
+        pct = int(round(far_shadowing * 100.0))
+        if far_end_candidates:
+            warnings.append(
+                "Far-end-only differential change observed without a credible internal reflection; "
+                "possible obstruction near the far end or termination change (scan from opposite end to verify)."
+            )
         warnings.append(
             f"Far-end open-pipe echo attenuated by ~{pct}% with no confirmed peak inside "
             f"{near_end_excl_cm:.0f}–{far_end_start_cm:.0f} cm; possible partial obstruction near the far end "
@@ -759,6 +776,10 @@ def analyze_scan(
         )
         occlusion_note = f"Far-End Attenuation ({pct}%)"
     elif far_end_candidates:
+        warnings.append(
+            "Far-end-only differential change observed without a credible internal reflection; "
+            "possible obstruction near the far end or termination change (scan from opposite end to verify)."
+        )
         occlusion_note = "Far-End Change Noted"
     else:
         occlusion_note = "Clear"

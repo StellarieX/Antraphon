@@ -533,6 +533,10 @@ async function runCapture(action) {{
     const schedBuf = await schedResp.arrayBuffer();
     const playback = new Float32Array(schedBuf);
 
+    if (action !== 'coupling-check') {{
+      setStatus('busy', 'Hands off phone — starting sweep in 0.5s...');
+      await new Promise(r => setTimeout(r, 550));
+    }}
     setStatus('busy', 'Playing sweeps out of iPhone speaker &amp; recording on iPhone mic — hold still...');
     const cap = await captureFullDuplex(playback, fs);
 
@@ -581,13 +585,19 @@ function renderScanResult(data) {{
 
   const banner = document.getElementById('resBanner');
   const shadow = m.far_end_shadowing_ratio;
+  const occText = m.occlusion_severity || '';
   const hasFarCand = (m.candidate_peaks || []).some(c => c.region === 'far_end_region');
-  const farAdvisory = m.dsp_status === 'no_detectable_anomaly' && ((shadow !== null && shadow >= 0.20) || hasFarCand);
+  const nearAdvisory = m.dsp_status === 'no_detectable_anomaly' && occText.startsWith('Near-End');
+  const farAdvisory = m.dsp_status === 'no_detectable_anomaly' && !nearAdvisory && ((shadow !== null && shadow >= 0.20) || hasFarCand);
   let cls = 'inconclusive', title = 'Inconclusive Scan', val = 'RETRY';
   if (m.dsp_status === 'anomaly_detected' && m.estimated_location_cm !== null) {{
     cls = 'detected';
     title = 'Obstruction Detected';
     val = m.estimated_location_cm.toFixed(1) + ' cm';
+  }} else if (nearAdvisory) {{
+    cls = 'inconclusive';
+    title = 'Near-End Dead-Zone Activity';
+    val = 'CHECK NEAR END';
   }} else if (farAdvisory) {{
     cls = 'inconclusive';
     title = 'No Internal Peak — Far-End Attenuation';

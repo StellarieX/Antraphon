@@ -136,19 +136,29 @@ def _load_archived_scan_into_state(scan_dir: Path) -> bool:
 
     qm = dict(summary.get("quality_metrics", {}))
     curves = load_scan_curves(scan_dir)
+    nom_res = float(summary.get("nominal_resolution_cm", 4.5))
+    far_start_fallback = max(
+        float(curves["near_end_exclusion_cm"]) + 1.0 if curves else 10.0,
+        session.geometry.length_cm - max(6.0, 1.5 * nom_res),
+    )
+    far_start_val = (
+        float(curves["far_end_start_cm"])
+        if (curves and curves.get("far_end_start_cm") is not None and float(curves["far_end_start_cm"]) > 0.0)
+        else far_start_fallback
+    )
     result = ScanAnalysisResult(
         scan_id=str(summary["scan_id"]),
         mode=summary.get("mode", "live"),
         dsp_status=summary.get("dsp_status", "inconclusive"),
         estimated_location_cm=summary.get("estimated_location_cm"),
-        nominal_resolution_cm=float(summary.get("nominal_resolution_cm", 0.0)),
+        nominal_resolution_cm=nom_res,
         sample_spacing_cm=0.0,
         repeatability_spread_cm=summary.get("repeatability_spread_cm"),
         calibration_valid=bool(summary.get("calibration_valid", True)),
         cap_reference_valid=bool(summary.get("cap_reference_valid", False)),
         range_origin_mode=qm.get("range_origin_mode", "direct_approximate"),
         near_end_exclusion_cm=float(curves["near_end_exclusion_cm"]) if curves else 9.0,
-        far_end_start_cm=0.0,
+        far_end_start_cm=far_start_val,
         detection_threshold=float(qm.get("detection_threshold", 0.0)),
         noise_sigma=float(qm.get("noise_sigma", 0.0)),
         time_s=np.empty(0, dtype=np.float64),
@@ -556,8 +566,11 @@ def _render_results() -> None:
         return
 
     # Authoritative DSP Result Banner
+    occ_txt = result.occlusion_severity or ""
+    near_advisory = result.dsp_status == "no_detectable_anomaly" and occ_txt.startswith("Near-End")
     far_advisory = (
         result.dsp_status == "no_detectable_anomaly"
+        and not near_advisory
         and (
             (result.far_end_shadowing_ratio is not None and result.far_end_shadowing_ratio >= 0.20)
             or any(c.region == "far_end_region" for c in result.candidate_peaks)
@@ -567,6 +580,10 @@ def _render_results() -> None:
         banner_cls = "detected"
         title = "Possible Obstruction Detected"
         value_txt = f"{result.estimated_location_cm:.1f} cm"
+    elif near_advisory:
+        banner_cls = "inconclusive"
+        title = "No Mid-Pipe Peak — Near-End Dead-Zone Activity"
+        value_txt = "CHECK NEAR END"
     elif far_advisory:
         banner_cls = "inconclusive"
         title = "No Internal Peak — Far-End Attenuation Noted"

@@ -270,12 +270,16 @@ class DetectionConfig:
         polarity, and direct-window cancellation gates intact.
         """
         gain_bounds = (0.08, 12.0) if webaudio else (0.5, 2.0)
+        # Mobile browser sweeps can see a sweep-0 hand-tap or AEC transient; require full
+        # per-sweep agreement (5/5 on 5-rep scans) to eliminate transient false positives.
+        sweep_agree = 0.85 if webaudio else 0.60
         if geometry.length_cm <= 75.0:
             # On a 50 cm pipe, a 25 cm reflection arrives at ~1.45 ms; keep the direct
             # alignment window tightly around t=0 so internal echoes never skew gain/alignment.
             return cls(
                 near_end_exclusion_cm=9.0,
                 far_end_margin_cm=6.0,
+                min_sweep_agreement_fraction=sweep_agree,
                 direct_window_pre_ms=0.45,
                 direct_window_post_ms=0.45,
                 gain_bounds=gain_bounds,
@@ -283,7 +287,7 @@ class DetectionConfig:
                 stft_hop=2,
                 stft_nfft=256,
             )
-        return cls(gain_bounds=gain_bounds)
+        return cls(gain_bounds=gain_bounds, min_sweep_agreement_fraction=sweep_agree)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

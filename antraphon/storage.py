@@ -79,6 +79,7 @@ def save_scan_artifacts(
             h_delta_envelope=result.h_delta_envelope,
             detection_threshold=np.array([result.detection_threshold], dtype=np.float64),
             near_end_exclusion_cm=np.array([result.near_end_exclusion_cm], dtype=np.float64),
+            far_end_start_cm=np.array([result.far_end_start_cm], dtype=np.float64),
             length_cm=np.array([session.geometry.length_cm], dtype=np.float64),
         )
 
@@ -127,6 +128,7 @@ def load_scan_curves(scan_dir: Path) -> dict[str, Any] | None:
             "h_delta_envelope": np.asarray(data["h_delta_envelope"], dtype=np.float64),
             "detection_threshold": float(data["detection_threshold"][0]),
             "near_end_exclusion_cm": float(data["near_end_exclusion_cm"][0]),
+            "far_end_start_cm": float(data["far_end_start_cm"][0]) if "far_end_start_cm" in data else None,
             "length_cm": float(data["length_cm"][0]),
         }
 
