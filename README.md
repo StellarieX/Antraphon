@@ -4,43 +4,51 @@
 
 <p align="center">
   <strong>Listen beyond the visible.</strong><br />
-  Non-destructive acoustic pipe reflectometry and dual-end ultrasonic-style diagnostics using commodity smartphone and laptop audio hardware.
+  Software-defined acoustic sensing and non-destructive pipe reflectometry using commodity smartphone and laptop audio hardware.
 </p>
 
 <p align="center">
-  <a href="#measured-hardware-validation">Hardware Validation</a> •
+  <a href="#empirical-hardware-validation">Hardware Benchmarks</a> •
+  <a href="docs/BENCHMARKS.md">Full 18-Run Ledger</a> •
   <a href="#key-capabilities">DSP &amp; Architecture</a> •
   <a href="#dual-end-acoustic-fusion">Dual-End Fusion</a> •
   <a href="#quick-start">Quick Start</a> •
-  <a href="#automated-tests">27 Automated Tests</a>
+  <a href="#automated-tests">28 Automated Tests</a>
 </p>
 
 ---
 
 ## Overview
 
-**ANTRAPHON** is an offline-first, non-destructive testing (NDT) acoustic reflectometry instrument for dry, air-filled pipes, conduits, and ducts. Commercial pipe inspection relies on invasive CCTV crawlers (`$5k–$50k`), rigid borescopes that jam at bends, or specialized ultrasonic transducers (`$2k+`). ANTRAPHON achieves sub-decimeter obstruction localization and empirical occlusion severity grading at **`$0` marginal hardware cost** using an ordinary smartphone (`48 kHz` full-duplex Web Audio over local HTTPS) or laptop speaker/microphone pair.
+**ANTRAPHON** is an offline-first, software-defined non-destructive testing (NDT) acoustic reflectometry instrument for dry, air-filled pipes, HVAC ducts, and electrical conduits. While industrial acoustic reflectometers, CCTV crawlers, and ultrasonic NDT rigs require dedicated hardware and specialized deployment, ANTRAPHON repurposes existing smartphone (`48 kHz` full-duplex Web Audio over local HTTPS) or laptop speakers and microphones at **`$0` incremental dedicated sensor cost**.
 
-In a **~2.2-second acoustic sweep**, ANTRAPHON injects a band-limited **Farina Exponential Sine Sweep (ESS)**, performs linear inverse-filter deconvolution, cancels the direct speaker-to-microphone blast by up to **40.8 dB** via sub-sample fractional-delay alignment, subtracts an empty-pipe baseline, renders an interactive **Acoustic X-Ray Pipe Profile** and **Dual-End Fusion** map, and exports self-contained printable **HTML Field Inspection Reports** plus portable **Diagnostic ZIP Bundles** ready for out-of-pipeline multimodal AI interpretation.
+In a **~2.2-second acoustic acquisition after calibration**, ANTRAPHON transmits a band-limited **Farina Exponential Sine Sweep (ESS)**, performs linear inverse-filter deconvolution, cancels the direct speaker-to-microphone blast by up to **40.8 dB** via sub-sample fractional-delay alignment, subtracts an empty-pipe baseline, renders computational acoustic imaging (**Acoustic X-Ray Pipe Profile**, signed/differential reflectograms, STFT distance-frequency maps, and **Dual-End Acoustic Fusion**), and exports self-contained printable **HTML Field Inspection Reports** plus portable **AI-Ready Diagnostic ZIP Bundles**.
 
 ### Core Engineering Principles
-- **Deterministic Offline-First Signal Processing:** All excitation synthesis, deconvolution, fractional alignment, noise estimation, peak validation, far-end shadowing, and dual-end fusion execute 100% locally with zero cloud or API-key dependencies.
-- **Zero-Contradiction Reliability Gates:** Every scan outputs an explicit deterministic status (`anomaly_detected`, `no_detectable_anomaly`, or `inconclusive`), complemented by an always-on **Far-End Attenuation (`CHECK FAR END`)** advisory whenever exit-end shadowing exceeds `20%`—eliminating false "Clear" banners when an obstruction sits near the far end.
-- **Anti-Hallucination AI Boundary:** Exported diagnostic bundles (`ai_packet.json`, 3-panel `diagnostic_sheet.png`, `pipe_schematic.png`, `raw.wav`, `inspection_report.html`, and `FRONTIER_AI_PROMPT.txt`) enforce that deterministic DSP measurements remain strictly authoritative while external multimodal models provide physical reasoning, confounder analysis, and next-step verification guidance.
+- **Deterministic Offline-First Edge Signal Processing:** All excitation synthesis, deconvolution, fractional alignment, signal-free noise estimation, peak validation, far-end shadowing, near-end dead-zone disambiguation, and dual-end fusion execute 100% locally with zero cloud dependencies.
+- **Uncertainty-Aware Reliability Gates:** Every scan outputs an explicit deterministic status (`anomaly_detected`, `no_detectable_anomaly`, or `inconclusive`), backed by a `12.0 dB` direct-cancellation floor, `5/5` WebAudio sweep agreement, standing-wave plateau rejection, and always-on **`CHECK NEAR END` / `CHECK FAR END`** advisories for boundary obstructions.
+- **Evidence-Constrained Multimodal AI-Ready Workflow:** Exported diagnostic bundles (`ai_packet.json`, 3-panel `diagnostic_sheet.png`, `pipe_schematic.png`, `raw.wav`, `inspection_report.html`, and `FRONTIER_AI_PROMPT.txt`) keep deterministic DSP measurements strictly authoritative while enabling physics-grounded external multimodal interpretation.
 
 ---
 
-## Measured Hardware Validation
+## Empirical Hardware Validation
 
-Measured on a real **`50.0 cm × 25.0 mm` ID dry PVC pipe** at `25 °C` (`c ≈ 346.5 m/s`, `48 kHz`, `1.0–4.8 kHz` ESS) using an iPhone over local HTTPS (`phone_bridge.py`) mirrored live to macOS:
+Evaluated across **18 real hardware runs** on a **`50.0 cm × 25.0 mm` ID dry PVC pipe** at `25 °C` (`c ≈ 346.5 m/s`, `48 kHz`, `1.0–4.8 kHz` ESS, nominal spatial resolution `4.56 cm`) using an iPhone over local HTTPS (`phone_bridge.py`) mirrored live to macOS. See [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md) for the complete 18-run replay-verified ledger and uncertainty methodology.
 
-| Test Scenario | Real Physical Object | Deterministic Verdict | Measured Location (Spread) | Occlusion / Advisory | Direct Cancellation | Sweeps Kept |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Control 1–3** | Empty open pipe (3 runs) | `no_detectable_anomaly` | — (`0/3` false positives) | `Clear` (`0–6.7%` shadowing) | `18.6 – 26.5 dB` | `5 / 5` |
-| **Low Occlusion** | Thin fabric ID-card lanyard strap | `anomaly_detected` | **`29.2 cm`** (`± 0.36 cm`, `7.7 σ`) | **`Low (Minor Discontinuity)`** | **`40.84 dB`** | `5 / 5` |
-| **Moderate Occlusion** | Rigid ballpoint pen (~12% bore area) | `anomaly_detected` | **`20.2 cm`** (`± 1.44 cm`, `12.6 σ`) | **`Moderate (Partial)`** | **`31.05 dB`** | `5 / 5` |
-| **Near-Exit Shadowing** | Pen positioned near far end (~40 cm) | `no_detectable_anomaly` | Far-end margin (`43–50 cm`) | **`Far-End Attenuation (37%)` — `CHECK FAR END`** | `22.24 dB` | `5 / 5` |
-| **Coupling Fault Guard** | Intentionally shifted phone fixture | `inconclusive` | `null` (honestly rejected) | `RETRY` | Rejected (`0 / 5`) | `0 / 5` |
+<p align="center">
+  <img src="docs/assets/hardware_benchmarks.png" alt="ANTRAPHON Empirical Hardware Benchmark Waveforms" width="900" />
+</p>
+
+| Validation Category (Runs) | Real Physical Objects Tested | Deterministic Verdict | Observed Measurement (Repeatability Spread) | Relative Severity / Advisory | Direct Cancellation | Sweeps Kept |
+| :--- | :--- | :--- | :--- | :--- | :---: | :---: |
+| **Empty Controls (5 runs)** | Empty open pipe | `no_detectable_anomaly` | **`0 / 5` internal false positives** | `4/5 Clear` · `1/5 Far-End Change Noted` (`0.0%` drop) | `15.9 – 30.2 dB` | `5 / 5` |
+| **Near-End Dead Zone (2 runs)** | Plastic plug (`~3 cm`), dense block (`~5 cm`) | `no_detectable_anomaly` | **`95.5%` far-end attenuation** / **`15.5 σ`** @ `~6.1 cm` | **`CHECK NEAR END`** (Dead-Zone Disambiguation) | `12.3 – 14.3 dB` | `5 / 5` |
+| **Interior Mid-Pipe (4 runs)** | Dense block near start; ballpoint pen (3 runs) | `anomaly_detected` | **`12.6 cm`**, **`13.7 cm`**, **`18.8 cm`** (`2.17 cm`), **`20.2 cm`** (`1.44 cm`) | **`Moderate (Partial)`** (`6.2 σ – 23.3 σ`) | `14.1 – 31.1 dB` | `5 / 5` |
+| **Low-Profile Interior (1 run)** | Thin fabric ID-card lanyard strap | `anomaly_detected` | **`29.2 cm`** (`0.36 cm` spread, `7.7 σ`) | **`Low (Minor Discontinuity)`** | **`40.84 dB`** | `5 / 5` |
+| **Far-End Exit Zone (3 runs)** | Pen near exit (`~40 cm`), ID strap + metal hook, pen at exit | `no_detectable_anomaly` | **`36.8%`** & **`41.0%`** far-end drop / `10.1 σ` exit diff | **`CHECK FAR END`** (Far-End Attenuation / Change) | `22.2 – 25.1 dB` | `5 / 5` |
+| **Fault Rejection Gates (3 runs)** | Shifted fixture, standing-wave ring (`8.7 dB`), Sweep-0 tap | `inconclusive` | `null` (honestly rejected, `0` false positives) | **`RETRY`** (`0/5` sweeps, `<12 dB` cancel, or `<5/5` agreement) | `Gated` | `0/5 – 5/5` |
+
+> **Methodology note:** Repeatability spread (`max−min` across sweeps) is reported separately from nominal spatial resolution (`4.56 cm`) and independently ruler-verified localization accuracy; see [docs/BENCHMARKS.md](docs/BENCHMARKS.md#4-scientific-boundaries--uncertainty-notes).
 
 ---
 
@@ -85,9 +93,12 @@ Single-ended acoustic reflectometry inherently has a near-end speaker-to-microph
 │   ├── diagnostics.py         # Structured AI measurement packet + optional vision adapter & offline fallback
 │   ├── simulation.py          # Deterministic seeded synthetic pipe simulator (for automated tests)
 │   └── storage.py             # Scan persistence, curves.npz, scorecard log, isolated replay & ZIP export
-├── tests/                     # 27 deterministic pytest unit & integration tests
+├── tests/                     # 28 deterministic pytest unit & integration tests
 ├── docs/
-│   └── ARCHITECTURE.md        # DSP mathematics, noise estimation, Dual-End Fusion & safety boundaries
+│   ├── ARCHITECTURE.md        # DSP mathematics, noise estimation, Dual-End Fusion & safety boundaries
+│   ├── BENCHMARKS.md          # Complete 18-run empirical hardware benchmark ledger & methodology
+│   └── assets/
+│       └── hardware_benchmarks.png  # 4-panel real hardware waveform evidence plot
 ├── assets/
 │   └── ANTRAPHON_Logo.png     # Monochrome instrument brand mark
 ├── .streamlit/config.toml     # Daylight Swiss-instrument Streamlit theme
@@ -171,7 +182,7 @@ Every scan provides a 1-click **`Export ZIP (For AI)`** bundle containing:
 - `diagnostic_sheet.png` & `pipe_schematic.png` (3-panel signed/differential/STFT visual proof)
 - `inspection_report.html` (printable field inspection sheet)
 - `raw.wav` (archival float32 PCM)
-- `FRONTIER_AI_PROMPT.txt` (physics-grounded, anti-hallucination analysis prompt)
+- `FRONTIER_AI_PROMPT.txt` (physics-grounded, evidence-constrained analysis prompt)
 
 Drop the ZIP into any multimodal frontier model for deep inspection without requiring API keys inside the app. (For automated CLI/headless pipelines, optional external vision-API credentials can still be configured via `.env` — see `.env.example`.)
 
@@ -183,14 +194,14 @@ Drop the ZIP into any multimodal frontier model for deep inspection without requ
 python -m pytest -q
 ```
 
-Runs **27 deterministic automated tests** without audio hardware, covering:
+Runs **28 deterministic automated tests** without audio hardware, covering:
 - `44.1 kHz` / `48 kHz` lag-to-distance & cap-anchored range conversion (no double standoff subtraction)
 - Farina ESS self-convolution zero-lag normalization & negative-lag 2nd/3rd harmonic separation
 - Fractional-delay alignment vs. integer alignment, positive-peak preference & true polarity-inversion rejection
-- WebAudio AGC scalar gain tolerance (`[0.08, 12.0]`) vs. strict desktop bounds (`[0.5, 2.0]`)
-- Short-pipe (`50 cm × 25 mm`) signal-free noise estimation (preventing obstruction self-masking)
-- Dual-feature occlusion severity, far-end-only rejection, reverberation-multiple annotation (`p=0`, `p=-S`)
-- **Dual-End Acoustic Fusion** cross-verification & far-end blind-zone recovery
+- WebAudio AGC scalar gain tolerance (`[0.08, 12.0]`) vs. strict desktop bounds (`[0.5, 2.0]`) & `5/5` WebAudio sweep agreement
+- Short-pipe (`50 cm × 25 mm`) signal-free noise estimation, `12.0 dB` cancellation floor & standing-wave plateau rejection
+- Dual-feature occlusion severity, near-end dead-zone disambiguation (`CHECK NEAR END`), far-end shadowing (`CHECK FAR END`), reverberation-multiple guard (`p=0`, `p=-S`, amplitude `<= 0.75 × primary`)
+- **Dual-End Acoustic Fusion** cross-verification & boundary blind-zone mitigation
 - Atomic calibration manifests, compatibility invalidation, metadata-isolated WAV replay, Plotly builders, HTML report generation, Blind Verification Scorecard, and ZIP export
 
 ---
