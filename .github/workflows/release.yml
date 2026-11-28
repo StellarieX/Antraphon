@@ -30,4 +30,5 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             --title "ANTRAPHON ${GITHUB_REF_NAME}" \
             --notes-file release_notes.md \
+            --latest \
             --verify-tag

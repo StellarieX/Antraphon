@@ -2,6 +2,11 @@
 
 All notable releases of **ANTRAPHON** are documented in this file.
 
+## [1.0.1] - 2026-11-29
+
+### Fixed
+- Cleanly formatted GitHub Release notes extraction via single-quoted tag annotations and `CHANGELOG.md`.
+
 ## [1.0.0] - 2026-11-29
 
 ### Added
