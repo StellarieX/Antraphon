@@ -358,6 +358,7 @@ def analyze_scan(
     stream_flags: list[str] | None = None,
     extra_warnings: list[str] | None = None,
     baseline_temperature_c: float | None = None,
+    empty_pipe_drift_floor: float | None = None,
 ) -> ScanAnalysisResult:
     """Run full differential reflectometry, quality gates, peak detection, and STFT mapping."""
     c = geometry.sound_speed_m_s
@@ -463,10 +464,15 @@ def analyze_scan(
     else:
         noise_sigma = max(pre_delta_sigma, late_delta_sigma, quiet_noise, 1e-6)
 
-    detection_threshold = max(
+    capture_threshold = max(
         det_cfg.threshold_noise_sigma * noise_sigma,
         det_cfg.min_peak_relative_to_direct * max(direct_peak, 1e-6),
     )
+    if empty_pipe_drift_floor is not None and (
+        not math.isfinite(empty_pipe_drift_floor) or empty_pipe_drift_floor < 0.0
+    ):
+        raise ValueError("Empty-pipe drift floor must be finite and non-negative.")
+    detection_threshold = max(capture_threshold, empty_pipe_drift_floor or 0.0)
 
     quality_metrics: dict[str, Any] = {
         "kept_sweeps": len(scan_agg.kept_indices),
@@ -487,6 +493,9 @@ def analyze_scan(
         "stft_window_footprint_cm": round(spectral_map.window_footprint_cm, 2),
         "stft_unpadded_df_hz": round(spectral_map.unpadded_df_hz, 1),
     }
+    if empty_pipe_drift_floor is not None:
+        quality_metrics["empty_pipe_drift_floor"] = empty_pipe_drift_floor
+        quality_metrics["within_capture_threshold"] = capture_threshold
 
     # Hard quality gates -> inconclusive
     inconclusive_reasons: list[str] = []
@@ -521,7 +530,7 @@ def analyze_scan(
         int_env = h_delta_env[internal_mask]
         int_max = float(np.max(int_env))
         int_med = float(np.median(int_env))
-        if int_max > 0.0 and int_med >= 0.85 * detection_threshold and (int_med / int_max) >= 0.78:
+        if int_max > 0.0 and int_med >= 0.85 * capture_threshold and (int_med / int_max) >= 0.78:
             inconclusive_reasons.append(
                 f"Non-localized standing-wave plateau across pipe interior (median/max={int_med / int_max:.2f}); "
                 "leave an unsealed ~5 mm air gap at pipe mouth, stabilize coupling, and retry."
@@ -561,10 +570,10 @@ def analyze_scan(
     # Bounded wlen (~6x nominal resolution) enforces local prominence so flat plateaus do not masquerade as peaks
     min_sep_samples = max(2, int(round((0.8 * nominal_resolution_cm) / max(sample_spacing_cm, 1e-4))))
     local_prom_wlen = max(15, int(round((6.0 * nominal_resolution_cm) / max(sample_spacing_cm, 1e-4))))
-    min_prominence = max(det_cfg.min_prominence_sigma * noise_sigma, 0.5 * detection_threshold)
+    min_prominence = max(det_cfg.min_prominence_sigma * noise_sigma, 0.5 * capture_threshold)
     peak_indices, props = signal.find_peaks(
         h_delta_env,
-        height=detection_threshold,
+        height=capture_threshold,
         prominence=min_prominence,
         distance=min_sep_samples,
         wlen=local_prom_wlen,
@@ -598,7 +607,7 @@ def analyze_scan(
 
     far_end_upper_cm = geometry.length_cm + max(det_cfg.far_end_margin_cm, nominal_resolution_cm)
     search_half_cm = max(nominal_resolution_cm, 6.0)
-    per_sweep_thresh = 0.6 * detection_threshold
+    per_sweep_thresh = 0.6 * capture_threshold
 
     for idx, dist_cm, env_amp, prom in filtered_peaks:
         if dist_cm < 0.0 or dist_cm > far_end_upper_cm:
@@ -655,7 +664,12 @@ def analyze_scan(
 
     # Filter repeatable internal candidates supported by raw scan energy
     credible_internal: list[CandidatePeak] = []
+    drift_limited = False
     for cand in sorted(internal_candidates, key=lambda c_item: c_item.distance_cm):
+        if detection_threshold > capture_threshold and h_delta_env[cand.sample_index] <= detection_threshold:
+            cand.label = "within_empty_pipe_drift"
+            drift_limited = True
+            continue
         agree = cand.sweep_agreement_fraction or 0.0
         spread = cand.sweep_spread_cm if cand.sweep_spread_cm is not None else 999.0
         # Verify raw scan has non-trivial energy near the candidate (not pure baseline dropout)
@@ -668,9 +682,12 @@ def analyze_scan(
         if (
             agree >= det_cfg.min_sweep_agreement_fraction
             and spread <= det_cfg.max_repeatability_spread_cm
-            and raw_scan_env >= 0.35 * detection_threshold
+            and raw_scan_env >= 0.35 * capture_threshold
         ):
             credible_internal.append(cand)
+
+    if drift_limited:
+        warnings.append("Some internal echoes are within the measured empty-pipe drift. Recheck the fixture and baseline.")
 
     if credible_internal:
         # Prefer earliest credible internal reflection rather than global maximum
@@ -749,10 +766,11 @@ def analyze_scan(
 
     # Non-repeatable internal candidates -> inconclusive rather than false positive
     if internal_candidates:
-        warnings.append(
-            "Internal differential peaks were detected in the averaged response but failed "
-            "per-sweep repeatability or raw-scan support checks."
-        )
+        if any(cand.label != "within_empty_pipe_drift" for cand in internal_candidates):
+            warnings.append(
+                "Internal differential peaks were detected in the averaged response but failed "
+                "per-sweep repeatability or raw-scan support checks."
+            )
         return ScanAnalysisResult(
             scan_id=scan_id,
             mode=mode,

@@ -1348,6 +1348,7 @@ def main() -> None:
                     stream_flags=capture.status_flags,
                     extra_warnings=neg_warnings + band_advisory(active_cal.excitation, geometry),
                     baseline_temperature_c=active_cal.geometry.temperature_c,
+                    empty_pipe_drift_floor=active_cal.empty_pipe_drift_floor,
                 )
                 scan_session = replace(active_cal, geometry=geometry)
                 scan_dir = RUNS_DIR / "scans" / scan_id

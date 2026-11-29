@@ -176,6 +176,8 @@ python phone_bridge.py --host YOUR_LAPTOP_IP --port 8502
 
 For live scans, the sweep end is limited to 80% of the first higher-order cutoff for the entered diameter. A narrower usable band reduces nominal spatial resolution. Recalibrate when the current temperature differs by 2 °C or more or the baseline is older than 24 hours. For CLI scans, pass `--temp-c` with the current pipe-air temperature.
 
+**Optional empty-pipe drift check.** Calibrate the same verified-empty pipe twice with the same device and settings. Remount the fixture between captures if you want to include that variation. After the second capture, run `python probe.py recheck-baseline <FIRST_CALIBRATION_ID>` on the laptop. Use the folder name of the first capture under `runs/calibrations/` as the ID. The tool compares the two recordings and uses the largest observed internal change as a detection floor for the second calibration. A scan with only ambiguous internal echoes reports `inconclusive`. The saved scan records the floor for replay. One comparison measures drift under those conditions.
+
 ### 2. CLI Hardware Validation & Offline Replay
 ```bash
 # List audio devices (non-Bluetooth WASAPI / Core Audio recommended)

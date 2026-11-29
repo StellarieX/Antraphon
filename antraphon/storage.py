@@ -303,6 +303,7 @@ def replay_saved_scan(
         raw_is_silent=is_silent,
         extra_warnings=[f"Replayed from recorded WAV ({wav_path.name}) using its own saved metadata."],
         baseline_temperature_c=(float(base_temp_raw) if base_temp_raw is not None else None),
+        empty_pipe_drift_floor=session.empty_pipe_drift_floor,
     )
     return result, session, raw_audio
 

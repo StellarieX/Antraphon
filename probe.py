@@ -24,6 +24,7 @@ from antraphon.calibration import (
     attach_cap_calibration,
     build_open_calibration,
     load_active_calibration,
+    recheck_empty_pipe,
     resolve_live_devices_for_session,
     validate_calibration_compatibility,
 )
@@ -260,6 +261,12 @@ def cmd_calibrate_cap(args: argparse.Namespace) -> int:
     return 0 if cap_data.cap_valid else 2
 
 
+def cmd_recheck_baseline(args: argparse.Namespace) -> int:
+    result = recheck_empty_pipe(Path(args.runs_dir), args.reference_id)
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def cmd_scan(args: argparse.Namespace) -> int:
     runs_dir = Path(args.runs_dir)
     session = load_active_calibration(runs_dir)
@@ -325,6 +332,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         raw_is_silent=capture.is_silent,
         stream_flags=capture.status_flags,
         baseline_temperature_c=session.geometry.temperature_c,
+        empty_pipe_drift_floor=session.empty_pipe_drift_floor,
     )
     scan_dir = runs_dir / "scans" / scan_id
     plots = generate_all_scan_plots(result, current_geometry, session.excitation, scan_dir)
@@ -530,6 +538,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_cap = sub.add_parser("calibrate-cap", help="Attach far-end rigid-cap timing reference to active calibration.")
     p_cap.set_defaults(func=cmd_calibrate_cap)
+
+    p_recheck = sub.add_parser("recheck-baseline", help="Compare two separately captured empty-pipe calibrations.")
+    p_recheck.add_argument("reference_id", help="Calibration ID from the first empty-pipe capture.")
+    p_recheck.set_defaults(func=cmd_recheck_baseline)
 
     p_scan = sub.add_parser("scan", help="Run live pipe scan against active calibration.")
     p_scan.add_argument("--temp-c", type=float, help="Current pipe air temperature in degrees Celsius.")
