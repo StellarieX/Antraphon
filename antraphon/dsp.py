@@ -424,11 +424,16 @@ def align_and_scale_sweep(
     alpha = float(np.dot(d_aligned, d_ref) / d_ref_energy)
     polarity_reversed = alpha < 0.0
 
-    # Residual and cancellation depth on the direct-reference window
+    # Residual and cancellation depth on the direct-reference window (scale-invariant to gain alpha)
     if abs(alpha) > 1e-9:
         residual = d_aligned - alpha * d_ref
-        residual_ratio = float(np.linalg.norm(residual) / math.sqrt(d_ref_energy))
-        cancellation_db = -20.0 * math.log10(max(residual_ratio, 1e-12))
+        denom = abs(alpha) * math.sqrt(d_ref_energy)
+        if denom > 1e-18:
+            residual_ratio = float(np.linalg.norm(residual) / denom)
+            cancellation_db = -20.0 * math.log10(max(residual_ratio, 1e-12))
+        else:
+            residual_ratio = 1.0
+            cancellation_db = 0.0
     else:
         residual_ratio = 1.0
         cancellation_db = 0.0
@@ -560,6 +565,9 @@ def process_sweep_segments(
     clip_flags: Sequence[bool] | None = None,
 ) -> tuple[AggregatedResponse, list[DeconvolvedSweep]]:
     """Deconvolve, align, reject outliers, and robustly average repeated sweeps."""
+    if not segments:
+        raise ValueError("No sweep segments provided for processing.")
+
     bandpass = (
         (sweep.config.f_start_hz, sweep.config.f_end_hz) if det_cfg.apply_bandpass else None
     )
@@ -582,7 +590,8 @@ def process_sweep_segments(
         cropped_irs.append(ir_win)
         rel_time_s = t_win
         # Estimate noise floor from pre-direct quiet margin
-        quiet_mask = t_win < -0.0015
+        quiet_cutoff_s = max(0.0015, 3.0 / max(sweep.config.effective_bandwidth_hz, 1.0))
+        quiet_mask = t_win < -quiet_cutoff_s
         if np.any(quiet_mask):
             q_mad = 1.4826 * float(np.median(np.abs(ir_win[quiet_mask] - np.median(ir_win[quiet_mask]))))
             noise_estimates.append(q_mad)
@@ -714,10 +723,13 @@ def compute_stft_reflectogram(
     Window centers map directly through ``time_to_distance_cm``.
     """
     arr = np.asarray(h_delta, dtype=np.float64)
+    if len(arr) < 4:
+        raise ValueError("Signal too short for STFT reflectogram (need at least 4 samples).")
     t_axis = np.asarray(time_s, dtype=np.float64)
     nperseg = max(16, int(round(nperseg_at_48k * (sample_rate_hz / 48000.0))))
-    nperseg = min(nperseg, len(arr))
+    nperseg = max(2, min(nperseg, len(arr)))
     hop_clamped = max(1, min(int(hop), nperseg - 1))
+    noverlap = min(nperseg - 1, max(0, nperseg - hop_clamped))
     nfft_eff = max(int(nfft), nperseg)
 
     freqs, stft_t, zxx = signal.stft(
@@ -725,12 +737,13 @@ def compute_stft_reflectogram(
         fs=sample_rate_hz,
         window="hann",
         nperseg=nperseg,
-        noverlap=nperseg - hop_clamped,
+        noverlap=noverlap,
         nfft=nfft_eff,
         boundary="zeros",
         padded=True,
     )
-    center_time_s = t_axis[0] + stft_t
+    t0 = float(t_axis[0]) if len(t_axis) else 0.0
+    center_time_s = t0 + stft_t
     distance_cm = np.asarray(time_to_distance_cm(center_time_s), dtype=np.float64)
 
     mag = np.abs(zxx)

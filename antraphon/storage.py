@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import uuid
 import zipfile
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -38,6 +40,7 @@ def save_scan_artifacts(
     raw_audio: np.ndarray,
     ai_report: dict[str, Any] | None = None,
     plot_paths: dict[str, Path] | None = None,
+    update_latest: bool = True,
 ) -> Path:
     """Persist a completed scan with raw WAV, measurement packet, metadata, and optional report."""
     scan_dir = runs_dir / "scans" / result.scan_id
@@ -103,15 +106,16 @@ def save_scan_artifacts(
         audio_summary=audio_label,
     )
 
-    atomic_write_json(
-        runs_dir / "latest_scan.json",
-        {
-            "scan_id": result.scan_id,
-            "mode": result.mode,
-            "created_utc": replay_meta["created_utc"],
-            "scan_dir": str(scan_dir.relative_to(runs_dir)),
-        },
-    )
+    if update_latest:
+        atomic_write_json(
+            runs_dir / "latest_scan.json",
+            {
+                "scan_id": result.scan_id,
+                "mode": result.mode,
+                "created_utc": replay_meta["created_utc"],
+                "scan_dir": str(scan_dir.relative_to(runs_dir)),
+            },
+        )
 
     return scan_dir
 
@@ -135,19 +139,33 @@ def load_scan_curves(scan_dir: Path) -> dict[str, Any] | None:
         }
 
 
-_VERIFICATION_LOCK = threading.Lock()
+_VERIFICATION_LOG_LOCK = threading.Lock()
+
+
+def _read_verification_log_safe(log_path: Path, backup_on_corrupt: bool = False) -> list[dict[str, Any]]:
+    try:
+        contents = log_path.read_bytes()
+    except FileNotFoundError:
+        return []
+    try:
+        raw = json.loads(contents)
+    except ValueError:
+        raw = None
+    trials = raw.get("trials") if isinstance(raw, dict) else None
+    if isinstance(trials, list) and all(isinstance(trial, dict) for trial in trials):
+        return trials
+    if backup_on_corrupt:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup = log_path.with_name(f"verification_log.corrupt.{stamp}.{uuid.uuid4().hex}.json")
+        with backup.open("xb") as backup_file:
+            backup_file.write(contents)
+    return []
 
 
 def load_verification_log(runs_dir: Path) -> list[dict[str, Any]]:
     """Load persisted blind-verification trial entries."""
-    log_path = runs_dir / "verification_log.json"
-    if not log_path.is_file():
-        return []
-    raw = json.loads(log_path.read_text(encoding="utf-8"))
-    trials = raw.get("trials") if isinstance(raw, dict) else None
-    if not isinstance(trials, list) or not all(isinstance(trial, dict) for trial in trials):
-        raise ValueError("The verification log is invalid. Restore it before recording more trials.")
-    return trials
+    with _VERIFICATION_LOG_LOCK:
+        return _read_verification_log_safe(runs_dir / "verification_log.json", backup_on_corrupt=False)
 
 
 def append_verification_trial(
@@ -190,12 +208,13 @@ def append_verification_trial(
         "calibration_id": calibration_id,
         "fixture_remounted": fixture_remounted,
     }
-    with _VERIFICATION_LOCK:
-        trials = load_verification_log(runs_dir)
+    with _VERIFICATION_LOG_LOCK:
+        log_path = runs_dir / "verification_log.json"
+        trials = _read_verification_log_safe(log_path, backup_on_corrupt=True)
         if any(trial.get("scan_id") == scan_id for trial in trials):
             raise ValueError("This scan already has a verification entry.")
         trials.append(entry)
-        atomic_write_json(runs_dir / "verification_log.json", {"trials": trials})
+        atomic_write_json(log_path, {"trials": trials})
     return entry
 
 
@@ -241,6 +260,14 @@ def replay_saved_scan(
 
     raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
     session = CalibrationSession.from_manifest_dict(raw_meta["calibration_manifest"])
+    temperatures = raw_meta.get("summary", {}).get("quality_metrics", {})
+    baseline_temperature_c = temperatures.get("baseline_temperature_c")
+    if "baseline_temperature_c" not in temperatures and temperatures.get("scan_temperature_c") is not None:
+        # The fork's older metadata stored the reference geometry and a separate scan temperature.
+        baseline_temperature_c = session.geometry.temperature_c
+        session.geometry = replace(
+            session.geometry, temperature_c=temperatures["scan_temperature_c"], temperature_assumed=False
+        )
     det_cfg = det_cfg or DetectionConfig.for_geometry(
         session.geometry,
         webaudio=(session.audio.host_api_name == "WebAudio-Safari"),
@@ -301,8 +328,10 @@ def replay_saved_scan(
     clip_frac = float(np.mean(np.abs(mono) >= det_cfg.clip_threshold)) if len(mono) else 0.0
     is_silent = peak_abs < 1e-4 or rms < 1e-5
 
+    orig_scan_id = str(raw_meta.get("scan_id", scan_dir.name))
+    base_scan_id = re.sub(r"^(?:replay_)+", "", orig_scan_id) or scan_dir.name
     result = analyze_scan(
-        scan_id=f"replay_{raw_meta.get('scan_id', scan_dir.name)}",
+        scan_id=f"replay_{base_scan_id}",
         mode="replay",
         scan_agg=scan_agg,
         h_base=session.h_base,
@@ -319,7 +348,7 @@ def replay_saved_scan(
         raw_clipping_fraction=clip_frac,
         raw_is_silent=is_silent,
         extra_warnings=[f"Replayed from recorded WAV ({wav_path.name}) using its own saved metadata."],
-        scan_temperature_c=raw_meta.get("summary", {}).get("quality_metrics", {}).get("scan_temperature_c"),
+        baseline_temperature_c=baseline_temperature_c,
     )
     return result, session, raw_audio
 
@@ -350,8 +379,7 @@ def export_scan_bundle_zip(scan_dir: Path, output_zip: Path | None = None) -> Pa
     if not scan_dir.is_dir():
         raise FileNotFoundError(f"Scan directory does not exist: {scan_dir}")
     prompt_path = scan_dir / "FRONTIER_AI_PROMPT.txt"
-    if not prompt_path.is_file():
-        prompt_path.write_text(FRONTIER_AI_PROMPT, encoding="utf-8")
+    prompt_path.write_text(FRONTIER_AI_PROMPT, encoding="utf-8", newline="\n")
     zip_path = output_zip or (scan_dir / f"{scan_dir.name}_bundle.zip")
     with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for file_path in sorted(scan_dir.rglob("*")):

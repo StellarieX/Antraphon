@@ -579,10 +579,11 @@ def build_interactive_xray_pipe(
         )
     elif dsp_status in ("no_detectable_anomaly", "anomaly_suspected"):
         is_far_advisory = dsp_status == "anomaly_suspected" or bool(occlusion_severity and occlusion_severity != "Clear")
+        occ_label = occlusion_severity or "Possible boundary change"
         fig.add_annotation(
             x=mid_valid,
             y=0.5,
-            text=f"{occlusion_severity} — scan opposite end" if is_far_advisory else "Clear inspection zone",
+            text=f"{occ_label} — scan opposite end" if is_far_advisory else "Clear inspection zone",
             showarrow=False,
             font={"size": 10.5, "color": "#B45309" if is_far_advisory else "#0F766E"},
         )

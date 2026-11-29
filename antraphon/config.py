@@ -34,6 +34,11 @@ class PipeGeometry:
     fixture_id: str = "default"
 
     def validate(self) -> None:
+        if not all(
+            math.isfinite(float(v))
+            for v in (self.length_cm, self.inner_diameter_mm, self.standoff_cm, self.temperature_c)
+        ):
+            raise ValueError("PipeGeometry dimensions and temperature_c must be finite numbers.")
         if self.length_cm <= 0.0:
             raise ValueError("Pipe length_cm must be positive.")
         if self.inner_diameter_mm <= 0.0:
@@ -98,6 +103,20 @@ class ExcitationConfig:
     def validate(self) -> None:
         if self.method not in ("ess", "linear_chirp"):
             raise ValueError(f"Unsupported excitation method: {self.method}")
+        if not all(
+            math.isfinite(float(v))
+            for v in (
+                self.f_start_hz,
+                self.f_end_hz,
+                self.duration_s,
+                self.fade_ms,
+                self.pre_roll_s,
+                self.post_roll_s,
+                self.gap_s,
+                self.amplitude_dbfs,
+            )
+        ):
+            raise ValueError("Excitation parameters must be finite numbers.")
         if self.sample_rate_hz < 8000:
             raise ValueError("sample_rate_hz must be at least 8000 Hz.")
         nyquist = self.sample_rate_hz / 2.0
@@ -149,9 +168,15 @@ class ExcitationConfig:
         with 0.15 s quiet gaps (~2.2 s total capture for 5 reps) to minimize hand tremor
         and OS adaptive gain clamping while maintaining >30x echo tail clearance.
         """
+        geometry.validate()
+        for name, val in (("f_start_hz", f_start_hz), ("f_end_hz", f_end_hz), ("amplitude_dbfs", amplitude_dbfs)):
+            if val is not None and not math.isfinite(float(val)):
+                raise ValueError(f"{name} must be a finite number.")
         safe_f_end = math.floor(min(geometry.plane_wave_limit_hz, 0.42 * sample_rate_hz))
         chosen_end = min(float(f_end_hz), safe_f_end) if f_end_hz is not None else min(8000.0, safe_f_end)
         chosen_start = float(f_start_hz) if f_start_hz is not None else min(1000.0, chosen_end / 2.0)
+        if chosen_start >= chosen_end:
+            chosen_start = max(20.0, min(chosen_end * 0.45, chosen_end - 100.0))
 
         if geometry.length_cm <= 75.0:
             return cls(

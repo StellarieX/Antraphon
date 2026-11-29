@@ -9,7 +9,12 @@ from typing import Any, Literal
 import numpy as np
 from scipy import signal
 
-from antraphon.config import DetectionConfig, ExcitationConfig, PipeGeometry, speed_of_sound_m_s
+from antraphon.config import (
+    DetectionConfig,
+    ExcitationConfig,
+    PipeGeometry,
+    speed_of_sound_m_s,
+)
 from antraphon.dsp import (
     AggregatedResponse,
     SpectralReflectogram,
@@ -308,23 +313,31 @@ def _evaluate_sweep_repeatability(
     return agreement, spread_cm
 
 
-def _scan_on_reference_grid(
-    scan: AggregatedResponse, reference_speed_m_s: float, scan_speed_m_s: float,
-) -> AggregatedResponse:
-    """Interpolate scan samples at the new delays for the same physical distances."""
-    if scan_speed_m_s == reference_speed_m_s:
-        return scan
-    scan_delays = scan.time_s * (reference_speed_m_s / scan_speed_m_s)
+def resample_baseline_for_temperature(
+    h_base: np.ndarray,
+    baseline_mad: np.ndarray,
+    time_s: np.ndarray,
+    baseline_temperature_c: float,
+    scan_temperature_c: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Warp positive-lag baseline echoes into the current temperature's arrival-time grid.
 
-    def resample(values: np.ndarray) -> np.ndarray:
-        return np.interp(scan_delays, scan.time_s, values)
+    For a fixed reflector at physical distance x, arrival time scales inversely with
+    sound speed: t_base = t_scan * (c_scan / c_base). Negative and zero lags (direct
+    speaker-to-microphone coupling) remain anchored at t = 0.
+    """
+    if abs(float(scan_temperature_c) - float(baseline_temperature_c)) <= 0.05:
+        return h_base, baseline_mad
 
-    return replace(
-        scan,
-        h_median=resample(scan.h_median),
-        mad=resample(scan.mad),
-        aligned_sweeps=[replace(sweep, ir_scaled=resample(sweep.ir_scaled)) for sweep in scan.aligned_sweeps],
-    )
+    c_base = speed_of_sound_m_s(baseline_temperature_c)
+    c_scan = speed_of_sound_m_s(scan_temperature_c)
+    ratio = c_scan / max(c_base, 1e-6)
+
+    t = np.asarray(time_s, dtype=np.float64)
+    t_query = np.where(t > 0.0, t * ratio, t)
+    h_warped = np.interp(t_query, t, np.asarray(h_base, dtype=np.float64))
+    mad_warped = np.interp(t_query, t, np.asarray(baseline_mad, dtype=np.float64))
+    return h_warped, mad_warped
 
 
 def analyze_scan(
@@ -344,16 +357,27 @@ def analyze_scan(
     raw_is_silent: bool = False,
     stream_flags: list[str] | None = None,
     extra_warnings: list[str] | None = None,
+    baseline_temperature_c: float | None = None,
+    *,
     scan_temperature_c: float | None = None,
 ) -> ScanAnalysisResult:
-    """Run full differential reflectometry, quality gates, peak detection, and STFT mapping."""
-    c = geometry.sound_speed_m_s
+    """Run full differential reflectometry on the current scan's temperature grid."""
     if scan_temperature_c is not None:
         if not -20.0 <= scan_temperature_c <= 70.0:
             raise ValueError("Scan temperature is outside the supported air temperature range.")
-        if mode == "live" and abs(scan_temperature_c - geometry.temperature_c) >= 2.0:
-            raise ValueError("Pipe temperature changed by at least 2 °C. Re-check the empty pipe.")
-        scan_agg = _scan_on_reference_grid(scan_agg, c, speed_of_sound_m_s(scan_temperature_c))
+        if baseline_temperature_c is None:
+            baseline_temperature_c = geometry.temperature_c
+        geometry = replace(geometry, temperature_c=scan_temperature_c, temperature_assumed=False)
+    scan_temperature_c = geometry.temperature_c
+    if baseline_temperature_c is not None and not -20.0 <= baseline_temperature_c <= 70.0:
+        raise ValueError("Baseline temperature is outside the supported air temperature range.")
+    if (
+        mode == "live"
+        and baseline_temperature_c is not None
+        and abs(scan_temperature_c - baseline_temperature_c) >= 2.0
+    ):
+        raise ValueError("Pipe temperature changed by at least 2 °C. Recalibrate the empty pipe.")
+    c = geometry.sound_speed_m_s
     fs = excitation.sample_rate_hz
     time_s = scan_agg.time_s
     sample_spacing_cm = (c / (2.0 * fs)) * 100.0
@@ -364,6 +388,12 @@ def analyze_scan(
         "cap_anchored" if use_cap_origin else "direct_approximate"
     )
     t_anchor_cap = t_cap_s if use_cap_origin else None
+    if baseline_temperature_c is not None:
+        h_base, baseline_mad = resample_baseline_for_temperature(
+            h_base, baseline_mad, time_s, baseline_temperature_c, scan_temperature_c
+        )
+        if t_anchor_cap is not None:
+            t_anchor_cap *= speed_of_sound_m_s(baseline_temperature_c) / c
     distance_cm = time_to_range_m(time_s, geometry, t_cap_s=t_anchor_cap, t_direct_s=0.0) * 100.0
 
     h_scan = scan_agg.h_median
@@ -385,10 +415,10 @@ def analyze_scan(
     )
 
     warnings: list[str] = list(extra_warnings or [])
-    if scan_temperature_c is not None and scan_temperature_c != geometry.temperature_c:
+    if baseline_temperature_c is not None and abs(scan_temperature_c - baseline_temperature_c) > 0.05:
         warnings.append(
             f"Time-of-flight correction used {scan_temperature_c:.1f} °C for the scan and "
-            f"{geometry.temperature_c:.1f} °C for the reference."
+            f"{baseline_temperature_c:.1f} °C for the reference."
         )
     if geometry.temperature_assumed:
         warnings.append(
@@ -404,20 +434,25 @@ def analyze_scan(
     if stream_flags:
         warnings.append(f"Audio stream status flags: {', '.join(stream_flags)}.")
 
-    # Compute direct peak & SNR from aligned scan vs pre-direct quiet noise
-    direct_mask = np.abs(time_s) <= 0.0025
-    direct_peak = float(np.max(np.abs(h_scan[direct_mask]))) if np.any(direct_mask) else 0.0
-    quiet_mask = time_s < -0.0015
-    if np.any(quiet_mask):
-        quiet_vals = h_scan[quiet_mask]
-        quiet_noise = 1.4826 * float(np.median(np.abs(quiet_vals - np.median(quiet_vals))))
-    else:
-        quiet_noise = 1e-6
-    direct_snr_db = 20.0 * math.log10(max(direct_peak, 1e-12) / max(quiet_noise, 1e-12))
-
     # Derive near-end exclusion zone from config + nominal resolution
     near_end_excl_cm = max(det_cfg.near_end_exclusion_cm, 1.5 * nominal_resolution_cm)
     far_end_start_cm = geometry.length_cm - max(det_cfg.far_end_margin_cm, 1.5 * nominal_resolution_cm)
+
+    # Compute direct peak & SNR from aligned scan vs signal-free quiet margin
+    quiet_cutoff_s = max(0.0015, 3.0 / max(excitation.effective_bandwidth_hz, 1.0))
+    direct_mask = np.abs(time_s) <= 0.0025
+    direct_peak = float(np.max(np.abs(h_scan[direct_mask]))) if np.any(direct_mask) else 0.0
+    quiet_mask = time_s < -quiet_cutoff_s
+    late_mask = distance_cm > (geometry.length_cm + max(20.0, 2.0 * nominal_resolution_cm))
+    if np.any(quiet_mask):
+        quiet_vals = h_scan[quiet_mask]
+        quiet_noise = 1.4826 * float(np.median(np.abs(quiet_vals - np.median(quiet_vals))))
+    elif np.any(late_mask):
+        late_vals = h_scan[late_mask]
+        quiet_noise = 1.4826 * float(np.median(np.abs(late_vals - np.median(late_vals))))
+    else:
+        quiet_noise = 1e-6
+    direct_snr_db = 20.0 * math.log10(max(direct_peak, 1e-12) / max(quiet_noise, 1e-12))
 
     # Estimate robust noise sigma from signal-free repeatability & quiet regions.
     # On short pipes (internal span <= 75 cm), a real obstruction plus its band-limited
@@ -430,7 +465,6 @@ def analyze_scan(
         if np.any(quiet_mask)
         else 0.0
     )
-    late_mask = distance_cm > (geometry.length_cm + 20.0)
     late_delta_sigma = (
         1.4826 * float(np.median(np.abs(h_delta[late_mask] - np.median(h_delta[late_mask]))))
         if np.any(late_mask)
@@ -439,7 +473,7 @@ def analyze_scan(
     if np.any(internal_mask):
         base_sigma = float(np.median(baseline_mad[internal_mask]))
         scan_sigma = float(np.median(scan_agg.mad[internal_mask]))
-        if internal_span_cm > 75.0:
+        if internal_span_cm > max(75.0, 12.0 * nominal_resolution_cm):
             delta_vals = h_delta[internal_mask]
             delta_sigma = 1.4826 * float(np.median(np.abs(delta_vals - np.median(delta_vals))))
         else:
@@ -455,6 +489,7 @@ def analyze_scan(
 
     quality_metrics: dict[str, Any] = {
         "scan_temperature_c": scan_temperature_c,
+        "baseline_temperature_c": baseline_temperature_c,
         "kept_sweeps": len(scan_agg.kept_indices),
         "total_sweeps": len(scan_agg.aligned_sweeps),
         "rejected_sweeps": len(scan_agg.rejected_indices),
@@ -646,7 +681,11 @@ def analyze_scan(
         spread = cand.sweep_spread_cm if cand.sweep_spread_cm is not None else 999.0
         # Verify raw scan has non-trivial energy near the candidate (not pure baseline dropout)
         win_mask = np.abs(distance_cm - cand.distance_cm) <= max(nominal_resolution_cm, 4.0)
-        raw_scan_env = float(np.max(compute_envelope(h_scan[win_mask], det_cfg.use_hilbert_envelope)))
+        raw_scan_env = (
+            float(np.max(compute_envelope(h_scan[win_mask], det_cfg.use_hilbert_envelope)))
+            if np.any(win_mask)
+            else 0.0
+        )
         if (
             agree >= det_cfg.min_sweep_agreement_fraction
             and spread <= det_cfg.max_repeatability_spread_cm
@@ -945,6 +984,8 @@ def fuse_bidirectional_scans(
 
     shadow_a = scan_a.get("far_end_shadowing_ratio")
     shadow_b = scan_b.get("far_end_shadowing_ratio")
+    occ_a = str(scan_a.get("occlusion_severity") or "")
+    occ_b = str(scan_b.get("occlusion_severity") or "")
     res_max = max(float(scan_a.get("nominal_resolution_cm", 4.5)), float(scan_b.get("nominal_resolution_cm", 4.5)))
 
     single_cov = 100.0 * max(0.0, far_a - near_a) / max(length_cm, 1e-6)
@@ -953,6 +994,9 @@ def fuse_bidirectional_scans(
 
     agreement_delta: float | None = None
     fused_locs: list[float] = []
+    suspected_a = status_a == "anomaly_suspected" or (shadow_a is not None and shadow_a >= 0.20)
+    suspected_b = status_b == "anomaly_suspected" or (shadow_b is not None and shadow_b >= 0.20)
+
     if status_a == "inconclusive" and status_b == "inconclusive":
         verdict: Literal[
             "cross_verified_single",
@@ -1001,14 +1045,27 @@ def fuse_bidirectional_scans(
                 else ""
             )
             summary = f"Confirmed from End B at {chosen:.1f} cm (End-A coordinates){extra}."
-    elif (shadow_a is not None and shadow_a >= 0.20) or (shadow_b is not None and shadow_b >= 0.20):
+    elif suspected_a or suspected_b:
         verdict = "far_end_advisory"
         parts = []
-        if shadow_a is not None and shadow_a >= 0.20:
-            parts.append(f"End A saw {int(round(shadow_a * 100))}% attenuation near End B")
-        if shadow_b is not None and shadow_b >= 0.20:
-            parts.append(f"End B saw {int(round(shadow_b * 100))}% attenuation near End A")
-        summary = "No sharp internal peak in either scan, but far-end attenuation noted: " + "; ".join(parts) + "."
+        if suspected_a:
+            if shadow_a is not None and shadow_a >= 0.20:
+                parts.append(f"End A saw {int(round(shadow_a * 100))}% attenuation near End B")
+            else:
+                parts.append(f"End A flagged boundary advisory ({occ_a or 'anomaly_suspected'})")
+        if suspected_b:
+            if shadow_b is not None and shadow_b >= 0.20:
+                parts.append(f"End B saw {int(round(shadow_b * 100))}% attenuation near End A")
+            else:
+                parts.append(f"End B flagged boundary advisory ({occ_b or 'anomaly_suspected'})")
+        summary = "No sharp internal peak in either scan, but boundary change noted: " + "; ".join(parts) + "."
+    elif status_a == "inconclusive" or status_b == "inconclusive":
+        verdict = "inconclusive"
+        failed_end = "End A" if status_a == "inconclusive" else "End B"
+        summary = (
+            f"Incomplete bidirectional coverage: {failed_end} was inconclusive, so the full pipe "
+            f"cannot be declared clear ({dual_cov:.0f}% single-end coverage). Repeat {failed_end} to verify."
+        )
     else:
         verdict = "clear_both_ends"
         summary = (

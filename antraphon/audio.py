@@ -391,8 +391,9 @@ def play_and_record(
 ) -> CaptureResult:
     """Execute simultaneous full-duplex playback and recording via sounddevice.
 
-    Wait for a non-blocking stream to finish within its playback duration plus
-    a grace period. A timed-out capture is discarded and requires a fresh retry.
+    Bound the wait for stream completion after the device opens. A timed-out
+    capture is discarded and requires a fresh retry. A duplex-open failure can
+    retry once in shared mode with a compatible configuration.
     """
     sd = _get_sounddevice(sd_module)
     pb = np.asarray(playback_2d, dtype=np.float32)
@@ -404,21 +405,24 @@ def play_and_record(
         raise ValueError(
             f"playback_2d has {pb.shape[1]} channels, expected audio_cfg.output_channels={audio_cfg.output_channels}."
         )
-    if timeout_s is None:
-        timeout_s = len(pb) / audio_cfg.sample_rate_hz + 3.0
-    if not math.isfinite(timeout_s) or timeout_s <= 0:
+    expected_duration_s = len(pb) / audio_cfg.sample_rate_hz
+    effective_timeout_s = max(12.0, expected_duration_s + 10.0) if timeout_s is None else float(timeout_s)
+    if not math.isfinite(effective_timeout_s) or effective_timeout_s <= 0:
         raise ValueError("Audio capture timeout must be a positive finite number.")
 
     def _attempt(cfg: AudioDeviceConfig, play_buf: np.ndarray) -> CaptureResult:
         is_wasapi = "wasapi" in cfg.host_api_name.lower()
         exclusive = cfg.audio_mode == "wasapi_exclusive"
         extra = _make_wasapi_extra(sd, exclusive=exclusive, is_wasapi=is_wasapi)
+        get_stream = getattr(sd, "get_stream", None)
+        use_stream_polling = callable(get_stream)
+        use_timed_wait = callable(getattr(sd, "wait", None)) and callable(getattr(sd, "stop", None))
         kwargs: dict[str, Any] = {
             "samplerate": cfg.sample_rate_hz,
             "channels": cfg.input_channels,
             "device": (cfg.input_id, cfg.output_id),
             "dtype": cfg.dtype,
-            "blocking": False,
+            "blocking": not (use_stream_polling or use_timed_wait),
         }
         if extra is not None:
             kwargs["extra_settings"] = extra
@@ -427,24 +431,51 @@ def play_and_record(
             raise _CaptureBusyError("Another native audio capture is in progress.")
         try:
             recorded = sd.playrec(play_buf, **kwargs)
-            stream = sd.get_stream()
-            try:
-                deadline = time.monotonic() + timeout_s
-                while stream.active:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        try:
-                            stream.abort()
-                        finally:
-                            raise TimeoutError("Audio capture timed out. Check the audio device and retry.")
-                    time.sleep(min(0.02, remaining))
-                status = sd.get_status()
-                flags = (
-                    "input_underflow", "input_overflow", "output_underflow", "output_overflow", "priming_output",
-                )
-                return _compute_capture_stats(recorded, cfg, [flag for flag in flags if getattr(status, flag, False)])
-            finally:
-                stream.close()
+            timeout_message = (
+                f"Full-duplex audio capture timed out after {effective_timeout_s:.1f} s. "
+                "Check the audio device and retry."
+            )
+            if use_stream_polling:
+                stream = get_stream()
+                try:
+                    deadline = time.monotonic() + effective_timeout_s
+                    while stream.active:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            try:
+                                stream.abort()
+                            finally:
+                                raise TimeoutError(timeout_message)
+                        time.sleep(min(0.02, remaining))
+                finally:
+                    stream.close()
+            elif use_timed_wait:
+                # Compatibility for injected backends without a stream handle.
+                wait_errors: list[Exception] = []
+
+                def wait_for_backend() -> None:
+                    try:
+                        sd.wait()
+                    except Exception as error:
+                        wait_errors.append(error)
+
+                waiter = threading.Thread(target=wait_for_backend, daemon=True)
+                waiter.start()
+                waiter.join(timeout=effective_timeout_s)
+                if waiter.is_alive():
+                    try:
+                        sd.stop()
+                    finally:
+                        raise TimeoutError(timeout_message)
+                if wait_errors:
+                    raise wait_errors[0]
+
+            get_status = getattr(sd, "get_status", None)
+            status = get_status() if callable(get_status) else None
+            flags = (
+                "input_underflow", "input_overflow", "output_underflow", "output_overflow", "priming_output",
+            )
+            return _compute_capture_stats(recorded, cfg, [flag for flag in flags if getattr(status, flag, False)])
         finally:
             _CAPTURE_LOCK.release()
 

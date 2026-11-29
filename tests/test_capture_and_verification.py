@@ -63,10 +63,18 @@ class CaptureAndVerificationTests(unittest.TestCase):
             self.assertEqual(stats["localized_trials"], 1)
             self.assertEqual(stats["mean_absolute_error_cm"], 3.0)
 
-    def test_unreadable_trial_log_is_preserved(self) -> None:
+    def test_unreadable_trial_log_is_preserved_if_backup_fails(self) -> None:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "verification_log.json"
             path.write_text("{", encoding="utf-8")
-            with self.assertRaises(ValueError):
-                append_verification_trial(path.parent, "scan", "inconclusive", None, None)
+            original_open = Path.open
+
+            def open_without_backup(file_path, *args, **kwargs):
+                if file_path.name.startswith("verification_log.corrupt."):
+                    raise OSError("Backup is unavailable")
+                return original_open(file_path, *args, **kwargs)
+
+            with patch.object(Path, "open", open_without_backup):
+                with self.assertRaisesRegex(OSError, "Backup is unavailable"):
+                    append_verification_trial(path.parent, "scan", "inconclusive", None, None)
             self.assertEqual(path.read_text(encoding="utf-8"), "{")

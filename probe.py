@@ -125,19 +125,16 @@ def cmd_record(args: argparse.Namespace) -> int:
         output_id=args.output_id,
         prefer_exclusive=args.exclusive,
     )
-    exc = replace(
-        ExcitationConfig.for_geometry(
-            geometry=geometry,
-            method=args.method,
-            sample_rate_hz=audio_cfg.sample_rate_hz,
-            f_start_hz=args.f_start,
-            f_end_hz=args.f_end,
-            repetitions=args.repetitions,
-            amplitude_dbfs=args.amplitude_dbfs,
-        ),
+    exc = ExcitationConfig(
+        method=args.method,
+        sample_rate_hz=audio_cfg.sample_rate_hz,
+        f_start_hz=args.f_start,
+        f_end_hz=args.f_end,
         duration_s=args.duration,
+        repetitions=args.repetitions,
+        amplitude_dbfs=args.amplitude_dbfs,
     )
-    exc.validate_for_geometry(geometry)
+    exc.validate()
     sweep = generate_excitation(exc)
     schedule = build_playback_schedule(
         sweep,
@@ -183,15 +180,19 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         prefer_exclusive=args.exclusive,
         selected_output_channel=args.output_channel,
     )
-    exc = ExcitationConfig(
-        method=args.method,
-        sample_rate_hz=audio_cfg.sample_rate_hz,
-        f_start_hz=args.f_start,
-        f_end_hz=args.f_end,
+    exc = replace(
+        ExcitationConfig.for_geometry(
+            geometry=geometry,
+            method=args.method,
+            sample_rate_hz=audio_cfg.sample_rate_hz,
+            f_start_hz=args.f_start,
+            f_end_hz=args.f_end,
+            repetitions=args.repetitions,
+            amplitude_dbfs=args.amplitude_dbfs,
+        ),
         duration_s=args.duration,
-        repetitions=args.repetitions,
-        amplitude_dbfs=args.amplitude_dbfs,
     )
+    exc.validate_for_geometry(geometry)
     advisories = band_advisory(exc, geometry)
     sweep = generate_excitation(exc)
     schedule = build_playback_schedule(
@@ -293,9 +294,10 @@ def cmd_scan(args: argparse.Namespace) -> int:
     runs_dir = Path(args.runs_dir)
     session = load_active_calibration(runs_dir)
     ok, reasons = resolve_live_devices_for_session(session)
+    current_geometry = session.geometry
     if ok and getattr(args, "temp_c", None) is not None:
-        current = replace(session.geometry, temperature_c=args.temp_c, temperature_assumed=False)
-        ok, reasons = validate_calibration_compatibility(session, geometry=current)
+        current_geometry = replace(session.geometry, temperature_c=args.temp_c, temperature_assumed=False)
+        ok, reasons = validate_calibration_compatibility(session, geometry=current_geometry)
     if not ok:
         print(
             json.dumps(
@@ -340,7 +342,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         scan_agg=scan_agg,
         h_base=session.h_base,
         baseline_mad=session.baseline_mad,
-        geometry=session.geometry,
+        geometry=current_geometry,
         excitation=session.excitation,
         det_cfg=det_cfg,
         calibration_valid=session.valid,
@@ -352,17 +354,18 @@ def cmd_scan(args: argparse.Namespace) -> int:
         raw_clipping_fraction=capture.clipping_fraction,
         raw_is_silent=capture.is_silent,
         stream_flags=capture.status_flags,
-        scan_temperature_c=getattr(args, "temp_c", None),
+        baseline_temperature_c=session.geometry.temperature_c,
     )
     scan_dir = runs_dir / "scans" / scan_id
-    plots = generate_all_scan_plots(result, session.geometry, session.excitation, scan_dir)
-    packet = build_ai_measurement_packet(result, session.geometry, session.excitation)
+    plots = generate_all_scan_plots(result, current_geometry, session.excitation, scan_dir)
+    packet = build_ai_measurement_packet(result, current_geometry, session.excitation)
     report = run_multimodal_diagnostics(
         packet=packet,
         image_paths=[plots["diagnostic_sheet"]],
         opt_in_external_upload=args.enable_ai,
     )
-    save_scan_artifacts(runs_dir, result, session, capture.raw_audio, report.to_dict(), plots)
+    scan_session = replace(session, geometry=current_geometry)
+    save_scan_artifacts(runs_dir, result, scan_session, capture.raw_audio, report.to_dict(), plots)
     if args.export_zip:
         export_scan_bundle_zip(scan_dir)
 
@@ -381,7 +384,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
         image_paths=[plots["diagnostic_sheet"]],
         opt_in_external_upload=args.enable_ai,
     )
-    save_scan_artifacts(runs_dir, result, session, raw_audio, report.to_dict(), plots)
+    save_scan_artifacts(runs_dir, result, session, raw_audio, report.to_dict(), plots, update_latest=False)
     print(json.dumps({"scan_dir": str(out_dir), "measurement": packet, "diagnostics": report.to_dict()}, indent=2))
     return 0
 
@@ -397,15 +400,16 @@ def cmd_synthetic_demo(args: argparse.Namespace) -> int:
         temperature_assumed=True,
         fixture_id="synthetic-fixture",
     )
-    exc = ExcitationConfig(
+    exc = ExcitationConfig.for_geometry(
+        geometry=geometry,
         method="ess",
         sample_rate_hz=48000,
         f_start_hz=1000.0,
         f_end_hz=6000.0,
-        duration_s=0.8,
         repetitions=5,
     )
-    det_cfg = DetectionConfig()
+    exc.validate_for_geometry(geometry)
+    det_cfg = DetectionConfig.for_geometry(geometry)
     audio_cfg = make_synthetic_audio_config(exc.sample_rate_hz)
 
     sweep, schedule, y_open, y_cap, y_scan = synthesize_open_cap_scan_suite(

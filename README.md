@@ -17,7 +17,7 @@
   <a href="#key-capabilities">DSP &amp; Architecture</a> •
   <a href="#dual-end-acoustic-fusion">Dual-End Fusion</a> •
   <a href="#quick-start">Quick Start</a> •
-  <a href="#automated-tests">28 Automated Tests</a>
+  <a href="#automated-tests">47 Automated Tests</a>
 </p>
 
 ---
@@ -26,7 +26,7 @@
 
 **ANTRAPHON** is an offline-first, software-defined non-destructive testing (NDT) acoustic reflectometry instrument for dry, air-filled pipes, HVAC ducts, and electrical conduits. While industrial acoustic reflectometers, CCTV crawlers, and ultrasonic NDT rigs require dedicated hardware and specialized deployment, ANTRAPHON repurposes existing smartphone (`48 kHz` full-duplex Web Audio over local HTTPS) or laptop speakers and microphones at **`$0` incremental dedicated sensor cost**.
 
-In a **~2.2-second acoustic acquisition after calibration**, ANTRAPHON transmits a band-limited **Farina Exponential Sine Sweep (ESS)**, performs linear inverse-filter deconvolution, cancels the direct speaker-to-microphone blast by up to **40.8 dB** via sub-sample fractional-delay alignment, subtracts an empty-pipe baseline, renders computational acoustic imaging (**Acoustic X-Ray Pipe Profile**, signed/differential reflectograms, STFT distance-frequency maps, and **Dual-End Acoustic Fusion**), and exports self-contained printable **HTML Field Inspection Reports** plus portable **AI-Ready Diagnostic ZIP Bundles**.
+In a **~2.2-second acoustic acquisition after calibration**, ANTRAPHON transmits a band-limited **Farina Exponential Sine Sweep (ESS)**, performs linear inverse-filter deconvolution, cancels the direct speaker-to-microphone blast by up to **41.3 dB** via sub-sample fractional-delay alignment, subtracts an empty-pipe baseline, renders computational acoustic imaging (**Acoustic X-Ray Pipe Profile**, signed/differential reflectograms, STFT distance-frequency maps, and **Dual-End Acoustic Fusion**), and exports self-contained printable **HTML Field Inspection Reports** plus portable **AI-Ready Diagnostic ZIP Bundles**.
 
 ### Core Engineering Principles
 - **Deterministic Offline-First Edge Signal Processing:** All excitation synthesis, deconvolution, fractional alignment, signal-free noise estimation, peak validation, far-end shadowing, near-end dead-zone disambiguation, and dual-end fusion execute 100% locally with zero cloud dependencies.
@@ -49,12 +49,12 @@ Evaluated across **18 real hardware runs** on a **`50.0 cm × 25.0 mm` ID dry PV
 
 | Validation Category (Runs) | Real Physical Objects Tested | Deterministic Verdict | Observed Measurement (Repeatability Spread) | Relative Severity / Advisory | Direct Cancellation | Sweeps Kept |
 | :--- | :--- | :--- | :--- | :--- | :---: | :---: |
-| **Empty Controls (5 runs)** | Empty open pipe | `no_detectable_anomaly` | **`0 / 5` internal false positives** | `4/5 Clear` · `1/5 Far-End Change Noted` (`0.0%` drop) | `15.9 – 30.2 dB` | `5 / 5` |
-| **Near-End Dead Zone (2 runs)** | Plastic plug (`~3 cm`), dense block (`~5 cm`) | `no_detectable_anomaly` | **`95.5%` far-end attenuation** / **`15.5 σ`** @ `~6.1 cm` | **`CHECK NEAR END`** (Dead-Zone Disambiguation) | `12.3 – 14.3 dB` | `5 / 5` |
-| **Interior Mid-Pipe (4 runs)** | Dense block near start; ballpoint pen (3 runs) | `anomaly_detected` | **`12.6 cm`**, **`13.7 cm`**, **`18.8 cm`** (`2.17 cm`), **`20.2 cm`** (`1.44 cm`) | **`Moderate (Partial)`** (`6.2 σ – 23.3 σ`) | `14.1 – 31.1 dB` | `5 / 5` |
-| **Low-Profile Interior (1 run)** | Thin fabric ID-card lanyard strap | `anomaly_detected` | **`29.2 cm`** (`0.36 cm` spread, `7.7 σ`) | **`Low (Minor Discontinuity)`** | **`40.84 dB`** | `5 / 5` |
-| **Far-End Exit Zone (3 runs)** | Pen near exit (`~40 cm`), ID strap + metal hook, pen at exit | `no_detectable_anomaly` | **`36.8%`** & **`41.0%`** far-end drop / `10.1 σ` exit diff | **`CHECK FAR END`** (Far-End Attenuation / Change) | `22.2 – 25.1 dB` | `5 / 5` |
-| **Fault Rejection Gates (3 runs)** | Shifted fixture, standing-wave ring (`8.7 dB`), Sweep-0 tap | `inconclusive` | `null` (honestly rejected, `0` false positives) | **`RETRY`** (`0/5` sweeps, `<12 dB` cancel, or `<5/5` agreement) | `Gated` | `0/5 – 5/5` |
+| **Empty Controls (5 runs)** | Empty open pipe | `no_detectable_anomaly` (`3/5`) / `anomaly_suspected` (`1/5`) / `inconclusive` (`1/5`) | **`0 / 5` internal false positives** | `3/5 Clear` · `1/5 Far-End Change Noted` · `1/5` gated (`11.30 dB` gain drop) | `11.3 – 30.3 dB` | `5 / 5` |
+| **Near-End Dead Zone (2 runs)** | Plastic plug (`~3 cm`), dense block (`~5 cm`) | `anomaly_suspected` | **`95.5%` far-end attenuation** / **`15.5 σ`** @ `~6.1 cm` | **`CHECK NEAR END`** (Dead-Zone Disambiguation) | `14.0 – 15.6 dB` | `5 / 5` |
+| **Interior Mid-Pipe (4 runs)** | Ballpoint pen (3 runs), dense snack block (1 gated `inconclusive`) | `anomaly_detected` (`3/4`) / `inconclusive` (`1/4` @ `11.85 dB`) | **`13.7 cm`**, **`18.8 cm`** (`2.17 cm`), **`20.2 cm`** (`1.44 cm`) | **`Moderate (Partial)`** (`6.2 σ – 17.6 σ`) | `11.9 – 30.7 dB` | `5 / 5` |
+| **Low-Profile Interior (1 run)** | Thin fabric ID-card lanyard strap | `anomaly_detected` | **`29.2 cm`** (`0.36 cm` spread, `7.7 σ`) | **`Low (Minor Discontinuity)`** | **`41.27 dB`** | `5 / 5` |
+| **Far-End Exit Zone (3 runs)** | Pen near exit (`~40 cm`), ID strap + metal hook, pen at exit | `anomaly_suspected` | **`36.8%`** & **`41.0%`** far-end drop / `10.1 σ` exit diff | **`CHECK FAR END`** (Far-End Attenuation / Change) | `21.5 – 25.9 dB` | `5 / 5` |
+| **Fault Rejection Gates (3 runs)** | Shifted fixture, standing-wave ring (`11.3 dB`), Sweep-0 tap | `inconclusive` | `null` (honestly rejected, `0` false positives) | **`RETRY`** (`0/5` sweeps, `<12 dB` cancel, or `<5/5` agreement) | `Gated` | `0/5 – 5/5` |
 
 > **Methodology note:** Repeatability spread (`max−min` across sweeps) is reported separately from nominal spatial resolution (`4.56 cm`) and independently ruler-verified localization accuracy; see [docs/BENCHMARKS.md](docs/BENCHMARKS.md#4-scientific-boundaries--uncertainty-notes).
 
@@ -101,7 +101,7 @@ Single-ended acoustic reflectometry inherently has a near-end speaker-to-microph
 │   ├── diagnostics.py         # Structured AI measurement packet + optional vision adapter & offline fallback
 │   ├── simulation.py          # Deterministic seeded synthetic pipe simulator (for automated tests)
 │   └── storage.py             # Scan persistence, curves.npz, scorecard log, isolated replay & ZIP export
-├── tests/                     # 28 deterministic pytest unit & integration tests
+├── tests/                     # 47 deterministic pytest unit & integration tests
 ├── docs/
 │   ├── ARCHITECTURE.md        # DSP mathematics, noise estimation, Dual-End Fusion & safety boundaries
 │   ├── BENCHMARKS.md          # Complete 18-run empirical hardware benchmark ledger & methodology
@@ -119,6 +119,22 @@ Single-ended acoustic reflectometry inherently has a near-end speaker-to-microph
 ```
 
 ---
+
+## Product Website
+
+The [product site](docs/index.html) includes an interactive scan walkthrough and an explorer for the 18 hardware benchmark runs. Serve it locally from the project root:
+
+```bash
+python -m http.server 8000 --bind 127.0.0.1 --directory docs
+```
+
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in a browser.
+
+After installing the project dependencies, run `python -m docs.generate_echo_demo` from the repository root to regenerate the website’s reflectogram from Antraphon’s deterministic simulator and DSP.
+
+### Deploy the product site on Vercel
+
+Import [StellarieX/Antraphon](https://github.com/StellarieX/Antraphon) in Vercel and keep the **Root Directory** at the repository root. [vercel.json](vercel.json) serves the static site from `docs/` and skips the install and build steps. The Streamlit instrument runs locally for audio capture.
 
 ## Quick Start
 
@@ -158,7 +174,7 @@ python phone_bridge.py --host YOUR_LAPTOP_IP --port 8502
 4. Insert an obstruction and tap **2. Scan Pipe** — the **Acoustic X-Ray**, **Differential Reflectogram**, **3-Panel Diagnostic Sheet**, and **Summary & Export** update live on the laptop.
 5. For near-end or far-end obstructions (or cross-verification), scan from the opposite end and open the **Dual-End Fusion** tab.
 
-For live scans, the sweep end is limited to 80% of the first higher-order cutoff for the entered diameter. A narrower usable band reduces nominal spatial resolution. Recalibrate when the current temperature differs by 2 °C or more or the baseline is older than 24 hours. When a current pipe-air temperature is supplied, the scan's echo samples are aligned to the reference distances before subtraction. The raw recording and reference remain unchanged. Replay reads the scan temperature from the saved metadata. For CLI scans, pass `--temp-c` with the current pipe-air temperature.
+For live scans, the sweep end is limited to 80% of the first higher-order cutoff for the entered diameter. A narrower usable band reduces nominal spatial resolution. Recalibrate when the current temperature differs by 2 °C or more or the baseline is older than 24 hours. When a current pipe-air temperature is supplied, the baseline echoes and rigid-cap timing are aligned to the scan before subtraction. Replay uses both temperatures from the saved metadata. For CLI scans, pass `--temp-c` with the current pipe-air temperature.
 
 ### Experimental baseline-free screen
 
@@ -213,7 +229,7 @@ Drop the ZIP into any multimodal frontier model for deep inspection without requ
 python -m pytest -q
 ```
 
-Runs **28 deterministic automated tests** without audio hardware, covering:
+Runs **47 deterministic automated tests** without audio hardware, covering:
 - `44.1 kHz` / `48 kHz` lag-to-distance & cap-anchored range conversion (no double standoff subtraction)
 - Farina ESS self-convolution zero-lag normalization & negative-lag 2nd/3rd harmonic separation
 - Fractional-delay alignment vs. integer alignment, positive-peak preference & true polarity-inversion rejection

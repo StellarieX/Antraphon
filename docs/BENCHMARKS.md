@@ -1,6 +1,6 @@
 # ANTRAPHON Empirical Hardware Benchmarks
 
-This document records the complete empirical hardware validation ledger for **ANTRAPHON** replayed deterministically against the current DSP engine (`v1.0.1+`, `28/28` automated tests passing).
+This document records the complete empirical hardware validation ledger for **ANTRAPHON** replayed deterministically against the current DSP engine (`47/47` automated tests passing).
 
 <p align="center">
   <picture>
@@ -36,13 +36,13 @@ All 18 hardware runs below were collected on a physical dry PVC pipe using a com
 | Validation Metric | Observed Result | Scope / Notes |
 | :--- | :--- | :--- |
 | **Total Logged Hardware Runs** | **18 runs** (4 sessions) | `5` clean empty controls · `10` physical obstruction runs · `3` fault/coupling captures |
-| **Clean Empty-Pipe Controls** | **0 / 5 internal false positives** | `5/5` returned `no_detectable_anomaly` (`4/5` `Clear`, `1/5` `Far-End Change Noted` at `0.0%` drop) |
-| **Interior Obstruction Detection** | **5 / 5 localized** | Estimated at `12.63 cm`, `13.71 cm`, `18.77 cm`, `20.21 cm`, `29.23 cm` (`6.2 σ – 23.3 σ`) |
-| **Near-End Dead-Zone Disambiguation** | **2 / 2 flagged `CHECK NEAR END`** | `95.5%` far-end echo attenuation (`~3 cm` plug) & `15.5 σ` dead-zone echo (`~5 cm` chikki) |
-| **Far-End Exit-Zone Advisory** | **3 / 3 flagged `CHECK FAR END`** | `36.8%` & `41.0%` far-end attenuation + `10.1 σ` exit-zone change |
-| **Fault & Coupling Rejection** | **3 / 3 returned `inconclusive`** | Shifted fixture (`0/5` sweeps), standing-wave ring (`8.66 dB`), and Sweep-0 tap transient (`4/5` agreement) |
-| **Peak Direct-Path Cancellation** | **40.84 dB** | Sub-sample fractional-delay alignment (`155727Z_7731eb`) |
-| **Automated Software Test Suite** | **28 / 28 passing** | Deterministic `pytest` coverage across DSP, fusion, storage, and UI builders |
+| **Clean Empty-Pipe Controls** | **0 / 5 internal false positives** | `3/5` `no_detectable_anomaly` (`Clear`) · `1/5` `anomaly_suspected` (`Far-End Change Noted`) · `1/5` gated `inconclusive` (`11.30 dB` under `alpha=0.163`) |
+| **Interior Obstruction Detection** | **4 / 4 passing localized** (`4/5` total) | Localized at `13.71 cm`, `18.77 cm`, `20.21 cm`, `29.23 cm` (`6.2 σ – 17.6 σ`); 1 capture gated `inconclusive` (`11.85 dB < 12.0 dB`) |
+| **Near-End Dead-Zone Disambiguation** | **2 / 2 flagged `anomaly_suspected`** | `CHECK NEAR END`: `95.5%` far-end echo attenuation (`~3 cm` plug) & `15.5 σ` dead-zone echo (`~5 cm` block) |
+| **Far-End Exit-Zone Advisory** | **3 / 3 flagged `anomaly_suspected`** | `CHECK FAR END`: `36.8%` & `41.0%` far-end attenuation + `10.1 σ` exit-zone change |
+| **Fault & Coupling Rejection** | **3 / 3 returned `inconclusive`** | Shifted fixture (`0/5` sweeps), standing-wave ring (`11.28 dB`), and Sweep-0 tap transient (`4/5` agreement) |
+| **Peak Direct-Path Cancellation** | **41.27 dB** | Sub-sample fractional-delay alignment (`155727Z_7731eb`) |
+| **Automated Software Test Suite** | **47 / 47 passing** | Deterministic `pytest` coverage across DSP, fusion, TLS pairing, temperature resampling, storage, and UI builders |
 
 ---
 
@@ -59,21 +59,21 @@ Every row below was verified by replaying the archived `raw.wav` + `scan_metadat
 
 | Batch | Scan ID | Physical Condition | DSP Verdict | Occlusion / Advisory | Far-End Drop | Direct Cancel | Direct SNR | Sweeps |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | :---: |
-| B0 | `150617Z_077490` | Empty open pipe | `no_detectable_anomaly` | `Clear` | `0.0%` | `24.27 dB` | `34.25 dB` | `5/5` |
-| B0 | `150633Z_1fcbf5` | Empty open pipe | `no_detectable_anomaly` | `Clear` | `6.7%` | `26.46 dB` | `29.69 dB` | `5/5` |
-| B0 | `154357Z_93c83f` | Empty open pipe | `no_detectable_anomaly` | `Far-End Change Noted` (`6.2 σ` exit drift) | `0.0%` | `18.56 dB` | `38.12 dB` | `5/5` |
-| B1 | `195922Z_8d1beb` | Empty open pipe | `no_detectable_anomaly` | `Clear` | `4.3%` | `15.87 dB` | `26.18 dB` | `5/5` |
-| B2 | `201927Z_d530b0` | Empty open pipe | `no_detectable_anomaly` | `Clear` | `0.0%` | `30.15 dB` | `42.46 dB` | `5/5` |
+| B0 | `150617Z_077490` | Empty open pipe | `no_detectable_anomaly` | `Clear` | `0.0%` | `14.27 dB` | `34.25 dB` | `5/5` |
+| B0 | `150633Z_1fcbf5` | Empty open pipe (`alpha=0.163` gain drop) | `inconclusive` | `Gated (< 12.0 dB scaled cancel)` | `—` | `11.30 dB` | `29.69 dB` | `5/5` |
+| B0 | `154357Z_93c83f` | Empty open pipe | `anomaly_suspected` | `Far-End Change Noted` (`24.5 σ` exit drift) | `0.0%` | `13.19 dB` | `38.12 dB` | `5/5` |
+| B1 | `195922Z_8d1beb` | Empty open pipe | `no_detectable_anomaly` | `Clear` | `4.3%` | `16.70 dB` | `26.18 dB` | `5/5` |
+| B2 | `201927Z_d530b0` | Empty open pipe | `no_detectable_anomaly` | `Clear` | `0.0%` | `30.25 dB` | `42.46 dB` | `5/5` |
 
-### B. Interior Obstruction Localization (5 Runs — 5 / 5 Detected)
+### B. Interior Obstruction Localization (5 Runs — 4 / 4 Quality-Passing Localized, 1 Marginal Gated `inconclusive`)
 
 | Batch | Scan ID | Physical Object (Placement Label) | DSP Verdict | Est. Location | Sweep Spread (`max−min`) | Peak SNR | Severity Grade | Direct Cancel | Direct SNR | Sweeps |
 | :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- | ---: | ---: | :---: |
-| B1 | `200146Z_6874ef` | Dense snack block near start | `anomaly_detected` | **`12.63 cm`** | `0.00 cm` | `23.3 σ` | `Moderate (Partial)` | `14.14 dB` | `38.29 dB` | `5/5` |
-| B1 | `195702Z_12a4ce` | Ballpoint pen (mid-pipe) | `anomaly_detected` | **`13.71 cm`** | `0.00 cm` | `9.5 σ` | `Moderate (Partial)` | `18.79 dB` | `41.09 dB` | `5/5` |
-| B2 | `202018Z_7901fc` | Ballpoint pen (front `~7–10 cm`, body to `~21 cm`) | `anomaly_detected` | **`18.77 cm`** | `2.17 cm` | `6.2 σ` | `Moderate (Partial)` | `25.29 dB` | `41.30 dB` | `5/5` |
-| B0 | `155110Z_6c0c12` | Ballpoint pen (mid-pipe) | `anomaly_detected` | **`20.21 cm`** | `1.44 cm` | `12.6 σ` | `Moderate (Partial)` | `31.05 dB` | `42.62 dB` | `5/5` |
-| B0 | `155727Z_7731eb` | Thin cloth ID-card lanyard strap | `anomaly_detected` | **`29.23 cm`** | `0.36 cm` | `7.7 σ` | `Low (Minor Discontinuity)` | **`40.84 dB`** | `42.36 dB` | `5/5` |
+| B1 | `200146Z_6874ef` | Dense snack block near start | `inconclusive` (`RETRY`) | `—` | `—` | `—` | `Gated (< 12.0 dB floor)` | `11.85 dB` | `38.29 dB` | `5/5` |
+| B1 | `195702Z_12a4ce` | Ballpoint pen (mid-pipe) | `anomaly_detected` | **`13.71 cm`** | `0.00 cm` | `17.6 σ` | `Moderate (Partial)` | `19.30 dB` | `41.09 dB` | `5/5` |
+| B2 | `202018Z_7901fc` | Ballpoint pen (front `~7–10 cm`, body to `~21 cm`) | `anomaly_detected` | **`18.77 cm`** | `2.17 cm` | `6.2 σ` | `Moderate (Partial)` | `25.23 dB` | `41.30 dB` | `5/5` |
+| B0 | `155110Z_6c0c12` | Ballpoint pen (mid-pipe) | `anomaly_detected` | **`20.21 cm`** | `1.44 cm` | `12.6 σ` | `Moderate (Partial)` | `30.67 dB` | `42.62 dB` | `5/5` |
+| B0 | `155727Z_7731eb` | Thin cloth ID-card lanyard strap | `anomaly_detected` | **`29.23 cm`** | `0.36 cm` | `7.7 σ` | `Low (Minor Discontinuity)` | **`41.27 dB`** | `42.36 dB` | `5/5` |
 
 ### C. Near-End Dead-Zone Disambiguation (2 Runs — 2 / 2 Flagged `CHECK NEAR END`)
 
@@ -81,8 +81,8 @@ Objects placed inside the `0–9.1 cm` speaker-to-microphone near-end guard cann
 
 | Batch | Scan ID | Physical Object (Placement Label) | DSP Verdict | Advisory / Severity | Near-End Peak | Far-End Drop | Direct Cancel | Direct SNR | Sweeps |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :---: |
-| B2 | `202205Z_c4afe1` | Plastic blockage plug (`~3 cm`, dead zone) | `no_detectable_anomaly` | **`Near-End Blockage Suspected (95% Shadowing)`** (`CHECK NEAR END`) | `13.2 σ` | **`95.5%`** | `12.26 dB` | `47.05 dB` | `5/5` |
-| B2 | `202052Z_eee10f` | Dense snack block (`~5 cm`, dead zone) | `no_detectable_anomaly` | **`Near-End Echo in Dead Zone (~6.1 cm)`** (`CHECK NEAR END`) | `15.5 σ` | `0.0%` | `14.34 dB` | `42.33 dB` | `5/5` |
+| B2 | `202205Z_c4afe1` | Plastic blockage plug (`~3 cm`, dead zone) | `anomaly_suspected` | **`Near-End Blockage Suspected (95% Shadowing)`** (`CHECK NEAR END`) | `13.2 σ` | **`95.5%`** | `15.57 dB` | `47.05 dB` | `5/5` |
+| B2 | `202052Z_eee10f` | Dense snack block (`~5 cm`, dead zone) | `anomaly_suspected` | **`Near-End Echo in Dead Zone (~6.1 cm)`** (`CHECK NEAR END`) | `15.5 σ` | `0.0%` | `14.04 dB` | `42.33 dB` | `5/5` |
 
 ### D. Far-End Exit-Zone Shadowing & Change Detection (3 Runs — 3 / 3 Flagged `CHECK FAR END`)
 
@@ -90,17 +90,17 @@ Objects sitting within the open-termination margin (`~43–50 cm`) perturb or at
 
 | Batch | Scan ID | Physical Object (Placement Label) | DSP Verdict | Advisory / Severity | Exit Peak | Far-End Drop | Direct Cancel | Direct SNR | Sweeps |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :---: |
-| B0 | `160432Z_ad6650` | Ballpoint pen near exit (`~40 cm`) | `no_detectable_anomaly` | **`Far-End Attenuation (37%)`** (`CHECK FAR END`) | — | **`36.8%`** | `22.24 dB` | `26.76 dB` | `5/5` |
-| B1 | `200307Z_e9513a` | ID strap + metal hook near exit | `no_detectable_anomaly` | **`Far-End Attenuation (41%)`** (`CHECK FAR END`) | `54.9 σ` | **`41.0%`** | `24.60 dB` | `40.63 dB` | `5/5` |
-| B2 | `202124Z_45c0e9` | Ballpoint pen at pipe exit | `no_detectable_anomaly` | **`Far-End Change Noted`** (`CHECK FAR END`) | `10.1 σ` | `0.0%` | `25.13 dB` | `42.37 dB` | `5/5` |
+| B0 | `160432Z_ad6650` | Ballpoint pen near exit (`~40 cm`) | `anomaly_suspected` | **`Far-End Attenuation (37%)`** (`CHECK FAR END`) | — | **`36.8%`** | `21.53 dB` | `26.76 dB` | `5/5` |
+| B1 | `200307Z_e9513a` | ID strap + metal hook near exit | `anomaly_suspected` | **`Far-End Attenuation (41%)`** (`CHECK FAR END`) | `54.9 σ` | **`41.0%`** | `25.94 dB` | `40.63 dB` | `5/5` |
+| B2 | `202124Z_45c0e9` | Ballpoint pen at pipe exit | `anomaly_suspected` | **`Far-End Change Noted`** (`CHECK FAR END`) | `10.1 σ` | `0.0%` | `25.36 dB` | `42.37 dB` | `5/5` |
 
 ### E. Coupling, Standing-Wave & Transient Fault Rejection (3 Runs — 3 / 3 Rejected as `inconclusive`)
 
 | Batch | Scan ID | Fault Condition | DSP Verdict | Gate Triggered | Direct Cancel | Direct SNR | Sweeps |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | :---: |
 | B0 | `150514Z_36c035` | Intentionally shifted phone fixture | `inconclusive` (`RETRY`) | Zero sweeps passed alignment/gain/correlation gates | `0.00 dB` | `35.66 dB` | `0/5` |
-| B1 | `200044Z_07de2e` | Coupling shift causing flat standing-wave ring | `inconclusive` (`RETRY`) | Direct cancellation `8.66 dB < 12.0 dB` floor & plateau guard | `8.66 dB` | `26.71 dB` | `5/5` |
-| B3 | `202405Z_49ec4a` | Empty pipe with Sweep-0 finger-tap transient | `inconclusive` (`RETRY`) | Candidate agreed on only `4/5` sweeps (`< 0.85` WebAudio agreement threshold) | `37.72 dB` | `40.30 dB` | `5/5` |
+| B1 | `200044Z_07de2e` | Coupling shift causing flat standing-wave ring | `inconclusive` (`RETRY`) | Direct cancellation `11.28 dB < 12.0 dB` floor & plateau guard | `11.28 dB` | `26.71 dB` | `5/5` |
+| B3 | `202405Z_49ec4a` | Empty pipe with Sweep-0 finger-tap transient | `inconclusive` (`RETRY`) | Candidate agreed on only `4/5` sweeps (`< 0.85` WebAudio agreement threshold) | `37.59 dB` | `40.30 dB` | `5/5` |
 
 ---
 
@@ -120,7 +120,7 @@ Objects sitting within the open-termination margin (`~43–50 cm`) perturb or at
 Raw audio recordings (`*.wav`, `*.npz`) are intentionally kept out of Git via `.gitignore`. To verify the deterministic DSP pipeline, synthetic benchmarks, or replay your own captured scans locally:
 
 ```bash
-# Run all 28 deterministic unit & integration tests (no audio hardware required)
+# Run all 47 deterministic unit & integration tests (no audio hardware required)
 python -m pytest -q
 
 # Run a deterministic synthetic obstruction benchmark with reverberations

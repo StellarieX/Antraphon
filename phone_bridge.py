@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+from dataclasses import replace
 from ipaddress import IPv4Address
 import json
 import secrets
 import ssl
+import threading
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -44,6 +46,7 @@ from antraphon.storage import create_scan_id, save_scan_artifacts
 APP_ROOT = Path(__file__).resolve().parent
 RUNS_DIR = APP_ROOT / "runs"
 ASSETS_LOGO = APP_ROOT / "assets" / "ANTRAPHON_Logo.png"
+_BRIDGE_WORK_LOCK = threading.Lock()
 
 
 def _logo_data_uri() -> str:
@@ -412,49 +415,62 @@ async function captureFullDuplex(playbackFloat32, sampleRate) {{
   if (ctx.state !== 'running') {{
     await ctx.resume();
   }}
-  const sourceNode = ctx.createMediaStreamSource(micStream);
   const chunks = [];
   let totalFrames = 0;
   let peakAbs = 0;
-
-  // Use ScriptProcessorNode directly: iOS Safari's Blob AudioWorklet often delivers all-zero input frames
-  const sp = ctx.createScriptProcessor(4096, 1, 1);
   let recording = true;
-  sp.onaudioprocess = (ev) => {{
-    if (!recording) return;
-    const ch0 = ev.inputBuffer.getChannelData(0);
-    const copy = new Float32Array(ch0.length);
-    for (let i = 0; i < ch0.length; i++) {{
-      const v = ch0[i];
-      copy[i] = v;
-      const a = Math.abs(v);
-      if (a > peakAbs) peakAbs = a;
+  let sourceNode = null;
+  let sp = null;
+  let tinyGain = null;
+  let player = null;
+
+  try {{
+    sourceNode = ctx.createMediaStreamSource(micStream);
+    // Use ScriptProcessorNode directly: iOS Safari's Blob AudioWorklet often delivers all-zero input frames
+    sp = ctx.createScriptProcessor(4096, 1, 1);
+    sp.onaudioprocess = (ev) => {{
+      if (!recording) return;
+      const ch0 = ev.inputBuffer.getChannelData(0);
+      const copy = new Float32Array(ch0.length);
+      for (let i = 0; i < ch0.length; i++) {{
+        const v = ch0[i];
+        copy[i] = v;
+        const a = Math.abs(v);
+        if (a > peakAbs) peakAbs = a;
+      }}
+      chunks.push(copy);
+      totalFrames += copy.length;
+    }};
+    sourceNode.connect(sp);
+    // Tiny non-zero gain (-100 dB, inaudible) prevents WebKit from pruning a 0-gain sink branch
+    tinyGain = ctx.createGain();
+    tinyGain.gain.value = 1e-5;
+    sp.connect(tinyGain);
+    tinyGain.connect(ctx.destination);
+
+    const playBuf = ctx.createBuffer(1, playbackFloat32.length, sampleRate);
+    playBuf.copyToChannel(playbackFloat32, 0);
+    player = ctx.createBufferSource();
+    player.buffer = playBuf;
+    player.connect(ctx.destination);
+
+    const durationMs = (playbackFloat32.length / sampleRate) * 1000;
+    const deadlineMs = performance.now() + durationMs + 900;
+    player.start(ctx.currentTime + 0.06);
+
+    while (totalFrames < playbackFloat32.length && performance.now() < deadlineMs) {{
+      await new Promise((resolve) => setTimeout(resolve, 30));
     }}
-    chunks.push(copy);
-    totalFrames += copy.length;
-  }};
-  sourceNode.connect(sp);
-  // Tiny non-zero gain (-100 dB, inaudible) prevents WebKit from pruning a 0-gain sink branch
-  const tinyGain = ctx.createGain();
-  tinyGain.gain.value = 1e-5;
-  sp.connect(tinyGain);
-  tinyGain.connect(ctx.destination);
-
-  const playBuf = ctx.createBuffer(1, playbackFloat32.length, sampleRate);
-  playBuf.copyToChannel(playbackFloat32, 0);
-  const player = ctx.createBufferSource();
-  player.buffer = playBuf;
-  player.connect(ctx.destination);
-
-  const durationMs = (playbackFloat32.length / sampleRate) * 1000;
-  player.start(ctx.currentTime + 0.06);
-
-  await new Promise((resolve) => setTimeout(resolve, durationMs + 250));
-  recording = false;
-  await new Promise((resolve) => setTimeout(resolve, 80));
-  sourceNode.disconnect();
-  sp.disconnect();
-  tinyGain.disconnect();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+  }} finally {{
+    recording = false;
+    try {{ if (sp) sp.onaudioprocess = null; }} catch (_) {{}}
+    try {{ if (player) player.stop(); }} catch (_) {{}}
+    try {{ if (player) player.disconnect(); }} catch (_) {{}}
+    try {{ if (sourceNode) sourceNode.disconnect(); }} catch (_) {{}}
+    try {{ if (sp) sp.disconnect(); }} catch (_) {{}}
+    try {{ if (tinyGain) tinyGain.disconnect(); }} catch (_) {{}}
+  }}
 
   const merged = new Float32Array(totalFrames);
   let offset = 0;
@@ -508,13 +524,29 @@ async function runCapture(action) {{
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || 'Server processing failed');
 
+    const reqFStart = Number(document.getElementById('fStart').value);
+    const reqFEnd = Number(document.getElementById('fEnd').value);
+    let clampedNote = '';
+    const retBand = (data.excitation && Number.isFinite(data.excitation.f_start_hz) && Number.isFinite(data.excitation.f_end_hz))
+      ? [Number(data.excitation.f_start_hz), Number(data.excitation.f_end_hz)]
+      : ((data.measurement && Array.isArray(data.measurement.chirp_band_hz) && data.measurement.chirp_band_hz.length === 2)
+          ? [Number(data.measurement.chirp_band_hz[0]), Number(data.measurement.chirp_band_hz[1])]
+          : null);
+    if (retBand && Number.isFinite(retBand[0]) && Number.isFinite(retBand[1])) {{
+      if (Math.abs(retBand[0] - reqFStart) > 0.5 || Math.abs(retBand[1] - reqFEnd) > 0.5) {{
+        document.getElementById('fStart').value = String(Math.round(retBand[0]));
+        document.getElementById('fEnd').value = String(Math.round(retBand[1]));
+        clampedNote = ` Band clamped to ${{Math.round(retBand[0])}}–${{Math.round(retBand[1])}} Hz for pipe diameter.`;
+      }}
+    }}
+
     if (action === 'coupling-check') {{
       const kind = data.good ? 'ok' : 'err';
       setStatus(kind, `Coupling ${{data.verdict}} · SNR: ${{data.direct_snr_db}} dB · Peak: ${{data.peak_abs}} · ${{data.advice}}`);
     }} else if (action === 'calibrate') {{
       calibrated = Boolean(data.valid);
       if (calibrated) {{
-        setStatus('ok', `Empty-pipe baseline calibrated. Cancellation: ${{data.quality_metrics.median_cancellation_db}} dB · SNR: ${{data.quality_metrics.direct_snr_db}} dB. Ready to scan.`);
+        setStatus('ok', `Empty-pipe baseline calibrated. Cancellation: ${{data.quality_metrics.median_cancellation_db}} dB · SNR: ${{data.quality_metrics.direct_snr_db}} dB. Ready to scan.${{clampedNote}}`);
       }} else {{
         setStatus('err', 'Calibration failed quality check: ' + (data.warnings || []).join('; '));
       }}
@@ -526,7 +558,7 @@ async function runCapture(action) {{
       }}
     }} else if (action === 'scan') {{
       await renderScanResult(data);
-      setStatus('ok', 'Scan complete! Mirrored live to desktop console.');
+      setStatus('ok', `Scan complete! Mirrored live to desktop console.${{clampedNote}}`);
     }}
   }} catch (err) {{
     setStatus('err', 'Error: ' + err.message);
@@ -622,6 +654,20 @@ apiFetch('/api/status').then(r => {{
 }}).then(st => {{
   if (st.calibrated) {{
     calibrated = true;
+    const syncField = (id, val) => {{
+      if (val !== undefined && val !== null && Number.isFinite(Number(val))) {{
+        const el = document.getElementById(id);
+        if (el) el.value = String(val);
+      }}
+    }};
+    syncField('lengthCm', st.length_cm);
+    syncField('diameterMm', st.diameter_mm);
+    syncField('standoffCm', st.standoff_cm);
+    syncField('tempC', st.temperature_c);
+    syncField('fStart', st.f_start_hz);
+    syncField('fEnd', st.f_end_hz);
+    syncField('reps', st.repetitions);
+    syncField('ampDbfs', st.amplitude_dbfs);
     document.getElementById('btnScan').disabled = false;
     document.getElementById('btnCap').disabled = false;
     setStatus('ok', `Active baseline loaded (L=${{st.length_cm}} cm, ${{st.sample_rate_hz}} Hz). Ready to scan or recalibrate.`);
@@ -724,6 +770,13 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
                         "calibrated": bool(compatible and cal.audio.host_api_name == "WebAudio-Safari"),
                         "calibration_id": cal.calibration_id,
                         "length_cm": cal.geometry.length_cm,
+                        "diameter_mm": cal.geometry.inner_diameter_mm,
+                        "standoff_cm": cal.geometry.standoff_cm,
+                        "temperature_c": cal.geometry.temperature_c,
+                        "f_start_hz": cal.excitation.f_start_hz,
+                        "f_end_hz": cal.excitation.f_end_hz,
+                        "repetitions": cal.excitation.repetitions,
+                        "amplitude_dbfs": cal.excitation.amplitude_dbfs,
                         "sample_rate_hz": cal.audio.sample_rate_hz,
                     },
                 )
@@ -848,110 +901,116 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
                 return
 
             if route == "/api/calibrate":
-                session, _ = build_open_calibration(
-                    raw_audio=raw_2d,
-                    selected_mono=mono,
-                    schedule=schedule,
-                    sweep=sweep,
-                    audio_cfg=audio_cfg,
-                    geometry=geometry,
-                    det_cfg=det_cfg,
-                    runs_dir=self.runs_dir,
-                    mode="live",
-                    clip_fraction=clip_frac,
-                    is_silent=is_silent,
-                    activate=True,
-                )
+                with _BRIDGE_WORK_LOCK:
+                    session, _ = build_open_calibration(
+                        raw_audio=raw_2d,
+                        selected_mono=mono,
+                        schedule=schedule,
+                        sweep=sweep,
+                        audio_cfg=audio_cfg,
+                        geometry=geometry,
+                        det_cfg=det_cfg,
+                        runs_dir=self.runs_dir,
+                        mode="live",
+                        clip_fraction=clip_frac,
+                        is_silent=is_silent,
+                        activate=True,
+                    )
                 self._send_json(HTTPStatus.OK, session.to_manifest_dict())
                 return
 
             if route == "/api/calibrate-cap":
-                session = load_active_calibration(self.runs_dir)
-                ok, reasons = validate_calibration_compatibility(session, geometry=geometry, excitation=exc)
-                if not ok:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Recalibrate empty pipe first: " + "; ".join(reasons)})
-                    return
-                _, cap_data = attach_cap_calibration(
-                    open_session=session,
-                    raw_audio=raw_2d,
-                    selected_mono=mono,
-                    schedule=schedule,
-                    sweep=sweep,
-                    audio_cfg=session.audio,
-                    det_cfg=DetectionConfig.for_geometry(session.geometry, webaudio=True),
-                    runs_dir=self.runs_dir,
-                    activate=True,
-                )
+                with _BRIDGE_WORK_LOCK:
+                    session = load_active_calibration(self.runs_dir)
+                    ok, reasons = validate_calibration_compatibility(
+                        session, audio_cfg=audio_cfg, geometry=geometry, excitation=exc
+                    )
+                    if not ok:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Recalibrate empty pipe first: " + "; ".join(reasons)})
+                        return
+                    _, cap_data = attach_cap_calibration(
+                        open_session=session,
+                        raw_audio=raw_2d,
+                        selected_mono=mono,
+                        schedule=schedule,
+                        sweep=sweep,
+                        audio_cfg=session.audio,
+                        det_cfg=DetectionConfig.for_geometry(session.geometry, webaudio=True),
+                        runs_dir=self.runs_dir,
+                        activate=True,
+                    )
                 self._send_json(HTTPStatus.OK, cap_data.to_dict())
                 return
 
             if route == "/api/scan":
-                session = load_active_calibration(self.runs_dir)
-                ok, reasons = validate_calibration_compatibility(
-                    session, geometry=geometry, excitation=exc
-                )
-                if not ok:
-                    self._send_json(
-                        HTTPStatus.BAD_REQUEST,
-                        {"error": "Recalibrate empty pipe first: " + "; ".join(reasons)},
+                with _BRIDGE_WORK_LOCK:
+                    session = load_active_calibration(self.runs_dir)
+                    ok, reasons = validate_calibration_compatibility(
+                        session, audio_cfg=audio_cfg, geometry=geometry, excitation=exc
                     )
-                    return
+                    if not ok:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"error": "Recalibrate empty pipe first: " + "; ".join(reasons)},
+                        )
+                        return
 
-                scan_det_cfg = DetectionConfig.for_geometry(session.geometry, webaudio=True)
-                segments = segment_continuous_recording(mono, schedule)
-                clip_flags = [
-                    bool(
-                        np.mean(np.abs(s.samples) >= scan_det_cfg.clip_threshold)
-                        > scan_det_cfg.max_clipping_fraction
+                    scan_det_cfg = DetectionConfig.for_geometry(geometry, webaudio=True)
+                    segments = segment_continuous_recording(mono, schedule)
+                    clip_flags = [
+                        bool(
+                            np.mean(np.abs(s.samples) >= scan_det_cfg.clip_threshold)
+                            > scan_det_cfg.max_clipping_fraction
+                        )
+                        for s in segments
+                    ]
+                    assert session.h_base is not None and session.baseline_mad is not None
+                    scan_agg, _ = process_sweep_segments(
+                        segments=segments,
+                        sweep=sweep,
+                        det_cfg=scan_det_cfg,
+                        ref_ir=session.h_base,
+                        window_post_s=session.window_post_s,
+                        window_pre_s=session.window_pre_s,
+                        clip_flags=clip_flags,
                     )
-                    for s in segments
-                ]
-                assert session.h_base is not None and session.baseline_mad is not None
-                scan_agg, _ = process_sweep_segments(
-                    segments=segments,
-                    sweep=sweep,
-                    det_cfg=scan_det_cfg,
-                    ref_ir=session.h_base,
-                    window_post_s=session.window_post_s,
-                    window_pre_s=session.window_pre_s,
-                    clip_flags=clip_flags,
-                )
-                scan_id = create_scan_id("live")
-                result = analyze_scan(
-                    scan_id=scan_id,
-                    mode="live",
-                    scan_agg=scan_agg,
-                    h_base=session.h_base,
-                    baseline_mad=session.baseline_mad,
-                    geometry=session.geometry,
-                    excitation=session.excitation,
-                    det_cfg=scan_det_cfg,
-                    calibration_valid=session.valid,
-                    t_cap_s=(
-                        session.cap.t_cap_s if (session.cap and session.cap.cap_valid) else None
-                    ),
-                    cap_reference_valid=bool(session.cap and session.cap.cap_valid),
-                    cap_peak_amplitude=(
-                        session.cap.cap_peak_amplitude
-                        if (session.cap and session.cap.cap_valid)
-                        else None
-                    ),
-                    raw_clipping_fraction=clip_frac,
-                    raw_is_silent=is_silent,
-                    extra_warnings=band_advisory(session.excitation, session.geometry),
-                    scan_temperature_c=geometry.temperature_c,
-                )
-                scan_dir = self.runs_dir / "scans" / scan_id
-                plots = generate_all_scan_plots(result, session.geometry, session.excitation, scan_dir)
-                packet = build_ai_measurement_packet(result, session.geometry, session.excitation)
-                report = run_multimodal_diagnostics(
-                    packet=packet,
-                    image_paths=[plots["diagnostic_sheet"]],
-                    opt_in_external_upload=False,
-                )
-                save_scan_artifacts(
-                    self.runs_dir, result, session, raw_2d, report.to_dict(), plot_paths=plots
-                )
+                    scan_id = create_scan_id("live")
+                    result = analyze_scan(
+                        scan_id=scan_id,
+                        mode="live",
+                        scan_agg=scan_agg,
+                        h_base=session.h_base,
+                        baseline_mad=session.baseline_mad,
+                        geometry=geometry,
+                        excitation=session.excitation,
+                        det_cfg=scan_det_cfg,
+                        calibration_valid=session.valid,
+                        t_cap_s=(
+                            session.cap.t_cap_s if (session.cap and session.cap.cap_valid) else None
+                        ),
+                        cap_reference_valid=bool(session.cap and session.cap.cap_valid),
+                        cap_peak_amplitude=(
+                            session.cap.cap_peak_amplitude
+                            if (session.cap and session.cap.cap_valid)
+                            else None
+                        ),
+                        raw_clipping_fraction=clip_frac,
+                        raw_is_silent=is_silent,
+                        extra_warnings=band_advisory(session.excitation, geometry),
+                        baseline_temperature_c=session.geometry.temperature_c,
+                    )
+                    scan_dir = self.runs_dir / "scans" / scan_id
+                    plots = generate_all_scan_plots(result, geometry, session.excitation, scan_dir)
+                    packet = build_ai_measurement_packet(result, geometry, session.excitation)
+                    report = run_multimodal_diagnostics(
+                        packet=packet,
+                        image_paths=[plots["diagnostic_sheet"]],
+                        opt_in_external_upload=False,
+                    )
+                    scan_session = replace(session, geometry=geometry)
+                    save_scan_artifacts(
+                        self.runs_dir, result, scan_session, raw_2d, report.to_dict(), plot_paths=plots
+                    )
                 self._send_json(
                     HTTPStatus.OK,
                     {"measurement": packet, "diagnostics": report.to_dict()},

@@ -113,6 +113,33 @@ def validate_model_json_response(raw_text: str) -> dict[str, Any]:
     }
 
 
+def validate_report_consistency(validated: dict[str, Any], packet: dict[str, Any]) -> None:
+    """Reject external model reports that contradict authoritative DSP status or claim unvalidated faults."""
+    status = str(packet.get("dsp_status", "inconclusive"))
+    summary_low = validated["summary"].lower()
+    full_low = "\n".join(
+        [validated["summary"], *validated["observations"], *validated["possible_explanations"]]
+    ).lower()
+    validated_classes = {str(c).lower() for c in packet.get("validated_fault_classes", [])}
+
+    if "leak" not in validated_classes:
+        if re.search(r"\b(confirmed\s+leak|leak\s+detected|active\s+leak|water\s+leak)\b", full_low):
+            raise ValueError("Model claimed an unvalidated leak diagnosis.")
+
+    if status == "anomaly_detected":
+        if re.search(r"\b(no\s+obstruction|no\s+detectable\s+anomaly|pipe\s+is\s+clear|completely\s+clear)\b", summary_low):
+            raise ValueError("Model summary contradicted authoritative anomaly_detected status.")
+    elif status == "anomaly_suspected":
+        if re.search(r"\b(no\s+obstruction|no\s+detectable\s+anomaly|pipe\s+is\s+clear|completely\s+clear)\b", summary_low):
+            raise ValueError("Model summary contradicted authoritative anomaly_suspected status.")
+    elif status in ("inconclusive", "no_detectable_anomaly"):
+        if re.search(
+            r"\b(obstruction|blockage|anomaly)\s+(detected|located|confirmed)\s+(at|near)\s+\d+(?:\.\d+)?\s*cm\b",
+            summary_low,
+        ):
+            raise ValueError(f"Model asserted a localized defect despite authoritative status '{status}'.")
+
+
 def generate_offline_fallback_report(
     packet: dict[str, Any], api_error: str | None = None
 ) -> DiagnosticReport:
@@ -400,6 +427,7 @@ def run_multimodal_diagnostics(
             return generate_offline_fallback_report(packet, api_error="No configured AI provider.")
 
         validated = validate_model_json_response(raw_text)
+        validate_report_consistency(validated, packet)
         return DiagnosticReport(
             source="multimodal_api",
             provider=used_provider,
