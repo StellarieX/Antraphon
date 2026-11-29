@@ -1,37 +1,38 @@
 {
   // Measurements transcribed from BENCHMARKS.md. Missing fields are unreported.
   const hardwareRuns = [
-    { id: "150617Z_077490", batch: "B0", group: "control", condition: "Empty open pipe", cancellation: 24.27, snr: 34.25, drop: 0, sweeps: "5/5" },
-    { id: "150633Z_1fcbf5", batch: "B0", group: "control", condition: "Empty open pipe", cancellation: 26.46, snr: 29.69, drop: 6.7, sweeps: "5/5" },
-    { id: "154357Z_93c83f", batch: "B0", group: "control", condition: "Empty open pipe", cancellation: 18.56, snr: 38.12, drop: 0, sweeps: "5/5",
-      note: "A 6.2σ change at the far end prompted an advisory." },
-    { id: "195922Z_8d1beb", batch: "B1", group: "control", condition: "Empty open pipe", cancellation: 15.87, snr: 26.18, drop: 4.3, sweeps: "5/5" },
-    { id: "201927Z_d530b0", batch: "B2", group: "control", condition: "Empty open pipe", cancellation: 30.15, snr: 42.46, drop: 0, sweeps: "5/5" },
-    { id: "200146Z_6874ef", batch: "B1", group: "interior", condition: "Dense block near the start", cancellation: 14.14, snr: 38.29, location: 12.63, spread: 0, sweeps: "5/5",
-      note: "Moderate partial obstruction." },
-    { id: "195702Z_12a4ce", batch: "B1", group: "interior", condition: "Ballpoint pen in the middle", cancellation: 18.79, snr: 41.09, location: 13.71, spread: 0, sweeps: "5/5",
-      note: "Moderate partial obstruction." },
-    { id: "202018Z_7901fc", batch: "B2", group: "interior", condition: "Ballpoint pen extending to ~21 cm", cancellation: 25.29, snr: 41.30, location: 18.77, spread: 2.17, sweeps: "5/5",
+    { id: "150617Z_077490", batch: "B0", group: "control", condition: "Empty open pipe", cancellation: 14.27, snr: 34.25, drop: 0, sweeps: "5/5" },
+    { id: "150633Z_1fcbf5", batch: "B0", group: "control", status: "Inconclusive", statusGroup: "fault", condition: "Empty open pipe (gain drop)", cancellation: 11.30, snr: 29.69, sweeps: "5/5",
+      note: "Severe gain drop (alpha=0.163) put scaled cancellation at 11.30 dB (< 12 dB floor); flagged for retry." },
+    { id: "154357Z_93c83f", batch: "B0", group: "control", status: "Anomaly suspected", statusGroup: "far", condition: "Empty open pipe", cancellation: 13.19, snr: 38.12, drop: 0, sweeps: "5/5",
+      note: "A 24.5σ change at the far end prompted an advisory." },
+    { id: "195922Z_8d1beb", batch: "B1", group: "control", condition: "Empty open pipe", cancellation: 16.70, snr: 26.18, drop: 4.3, sweeps: "5/5" },
+    { id: "201927Z_d530b0", batch: "B2", group: "control", condition: "Empty open pipe", cancellation: 30.25, snr: 42.46, drop: 0, sweeps: "5/5" },
+    { id: "200146Z_6874ef", batch: "B1", group: "interior", status: "Inconclusive", statusGroup: "fault", condition: "Dense block near the start", cancellation: 11.85, snr: 38.29, sweeps: "5/5",
+      note: "Scaled cancellation was 11.85 dB (< 12 dB floor); flagged for retry instead of localizing." },
+    { id: "195702Z_12a4ce", batch: "B1", group: "interior", condition: "Ballpoint pen in the middle", cancellation: 19.30, snr: 41.09, location: 13.71, spread: 0, sweeps: "5/5",
+      note: "Moderate partial obstruction (17.6σ)." },
+    { id: "202018Z_7901fc", batch: "B2", group: "interior", condition: "Ballpoint pen extending to ~21 cm", cancellation: 25.23, snr: 41.30, location: 18.77, spread: 2.17, sweeps: "5/5",
       note: "Moderate partial obstruction. Its front was placed at approximately 7–10 cm." },
-    { id: "155110Z_6c0c12", batch: "B0", group: "interior", condition: "Ballpoint pen in the middle", cancellation: 31.05, snr: 42.62, location: 20.21, spread: 1.44, sweeps: "5/5",
+    { id: "155110Z_6c0c12", batch: "B0", group: "interior", condition: "Ballpoint pen in the middle", cancellation: 30.67, snr: 42.62, location: 20.21, spread: 1.44, sweeps: "5/5",
       note: "Moderate partial obstruction." },
-    { id: "155727Z_7731eb", batch: "B0", group: "interior", condition: "Thin fabric lanyard strap", cancellation: 40.84, snr: 42.36, location: 29.23, spread: .36, sweeps: "5/5",
+    { id: "155727Z_7731eb", batch: "B0", group: "interior", condition: "Thin fabric lanyard strap", cancellation: 41.27, snr: 42.36, location: 29.23, spread: .36, sweeps: "5/5",
       note: "Minor discontinuity. This run had the highest direct-path cancellation." },
-    { id: "202205Z_c4afe1", batch: "B2", group: "near", condition: "Plastic plug near ~3 cm", cancellation: 12.26, snr: 47.05, drop: 95.5, sweeps: "5/5",
+    { id: "202205Z_c4afe1", batch: "B2", group: "near", condition: "Plastic plug near ~3 cm", cancellation: 15.57, snr: 47.05, drop: 95.5, sweeps: "5/5",
       note: "Check near end. The plug strongly attenuated the far-end reflection." },
-    { id: "202052Z_eee10f", batch: "B2", group: "near", condition: "Dense block near ~5 cm", cancellation: 14.34, snr: 42.33, drop: 0, sweeps: "5/5",
+    { id: "202052Z_eee10f", batch: "B2", group: "near", condition: "Dense block near ~5 cm", cancellation: 14.04, snr: 42.33, drop: 0, sweeps: "5/5",
       note: "Check near end. The strongest echo in the entrance margin was near 6.1 cm." },
-    { id: "160432Z_ad6650", batch: "B0", group: "far", condition: "Ballpoint pen near the exit", cancellation: 22.24, snr: 26.76, drop: 36.8, sweeps: "5/5",
+    { id: "160432Z_ad6650", batch: "B0", group: "far", condition: "Ballpoint pen near the exit", cancellation: 21.53, snr: 26.76, drop: 36.8, sweeps: "5/5",
       note: "Check far end. The open-end reflection lost 36.8% of its strength." },
-    { id: "200307Z_e9513a", batch: "B1", group: "far", condition: "ID strap and metal hook near the exit", cancellation: 24.60, snr: 40.63, drop: 41, sweeps: "5/5",
+    { id: "200307Z_e9513a", batch: "B1", group: "far", condition: "ID strap and metal hook near the exit", cancellation: 25.94, snr: 40.63, drop: 41, sweeps: "5/5",
       note: "Check far end. The open-end reflection lost 41.0% of its strength." },
-    { id: "202124Z_45c0e9", batch: "B2", group: "far", condition: "Ballpoint pen at the pipe exit", cancellation: 25.13, snr: 42.37, drop: 0, sweeps: "5/5",
+    { id: "202124Z_45c0e9", batch: "B2", group: "far", condition: "Ballpoint pen at the pipe exit", cancellation: 25.36, snr: 42.37, drop: 0, sweeps: "5/5",
       note: "Check far end. A 10.1σ change at the exit prompted an advisory." },
     { id: "150514Z_36c035", batch: "B0", group: "fault", condition: "Phone fixture shifted", cancellation: 0, snr: 35.66, sweeps: "0/5",
       note: "No sweep passed the alignment and gain checks." },
-    { id: "200044Z_07de2e", batch: "B1", group: "fault", condition: "Standing wave after a coupling shift", cancellation: 8.66, snr: 26.71, sweeps: "5/5",
+    { id: "200044Z_07de2e", batch: "B1", group: "fault", condition: "Standing wave after a coupling shift", cancellation: 11.28, snr: 26.71, sweeps: "5/5",
       note: "Cancellation fell below the 12 dB floor and the trace triggered the standing-wave guard." },
-    { id: "202405Z_49ec4a", batch: "B3", group: "fault", condition: "Finger tap during the first sweep", cancellation: 37.72, snr: 40.30, sweeps: "5/5",
+    { id: "202405Z_49ec4a", batch: "B3", group: "fault", condition: "Finger tap during the first sweep", cancellation: 37.59, snr: 40.30, sweeps: "5/5",
       note: "Four of the five sweeps agreed on the candidate echo. This setup required all five to agree." },
   ];
 
@@ -54,7 +55,7 @@
     },
     drop: {
       label: "Far-end reflection drop", unit: "%", max: 100, ticks: [0, 25, 50, 75, 100], digits: 1,
-      note: "A high drop means the open-end reflection weakened relative to the empty-pipe baseline. The plot uses the ten runs with a logged drop.",
+      note: "A high drop means the open-end reflection weakened relative to the empty-pipe baseline. The plot uses the nine quality-passing runs with a logged drop.",
     },
     location: {
       label: "Estimated obstruction location", unit: "cm", max: 50, ticks: [0, 10, 20, 30, 40, 50], digits: 2, margins: [9.1, 43],
@@ -227,8 +228,8 @@
     runContext.textContent = group.label + " / " + run.batch;
     runId.textContent = run.id;
     runCondition.textContent = run.condition;
-    runStatus.textContent = group.status;
-    runStatus.dataset.group = run.group;
+    runStatus.textContent = run.status ?? group.status;
+    runStatus.dataset.group = run.statusGroup ?? run.group;
     runNote.textContent = run.note ?? "";
     runNote.hidden = !run.note;
 

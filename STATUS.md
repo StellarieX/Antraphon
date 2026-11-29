@@ -12,7 +12,7 @@
 
 ## Software-Tested
 
-- `python -m pytest -q`: **38 automated tests passing** covering 44.1/48 kHz range conversion, ESS harmonic separation, fast short-pipe sweep scheduling, wide-pipe plane-wave clamping, temperature-compensated baseline resampling, fractional vs. integer alignment, WebAudio AGC gain scaling & `5/5` sweep agreement, polarity-inversion rejection, short-pipe non-self-masking detection, `12.0 dB` cancellation & standing-wave plateau guards, `anomaly_suspected` boundary disambiguation, dual-feature occlusion severity, **Dual-End Acoustic Fusion** (including incomplete/suspected end guards), pure-Python TLS rotation, Bearer pairing auth, stalled-driver timeout protection, corrupt verification-log backup preservation, AI report semantic consistency rejection, mocked audio negotiation, atomic manifest persistence/invalidation, metadata-isolated WAV replay, interactive Plotly builders, printable HTML reports, and ZIP export.
+- `python -m pytest -q`: **43 automated tests passing** covering 44.1/48 kHz range conversion, ESS harmonic separation, fast short-pipe sweep scheduling, wide-pipe plane-wave clamping, temperature-compensated baseline resampling, fractional vs. integer alignment, scale-invariant direct cancellation depth, WebAudio AGC gain scaling & `5/5` sweep agreement, polarity-inversion rejection, short-pipe non-self-masking detection, `12.0 dB` cancellation & standing-wave plateau guards, `anomaly_suspected` boundary disambiguation, dual-feature occlusion severity, **Dual-End Acoustic Fusion** (including incomplete/suspected end guards), pure-Python TLS rotation, Bearer pairing auth, WebAudio `/api/status` sync, stalled-driver timeout protection, corrupt verification-log backup preservation, AI report semantic consistency rejection, mocked audio negotiation, atomic manifest persistence/invalidation, metadata-isolated WAV replay, interactive Plotly builders, printable HTML reports, and ZIP export.
 - `app.py`: verified via Streamlit `AppTest` with **0 exceptions** and **0 deprecation warnings**.
 - `phone_bridge.py`: verified TLS startup, live iOS Safari full-duplex capture, `1s` coupling check, `0.55 s` hands-off start delay, and live desktop mirroring.
 
@@ -22,11 +22,11 @@ Full 18-run replay-verified tables, methodology notes, and 4-panel waveform plot
 
 | Group | Runs | Key Observed Outcomes (Replayed on Current `HEAD`) |
 | :--- | :---: | :--- |
-| **Clean Empty Controls** | `5` | `5/5` `no_detectable_anomaly` (**`0/5` internal false positives**; `4/5` `Clear`, `1/5` `Far-End Change Noted` at `0.0%` drop; `15.87–30.15 dB` cancel) |
-| **Interior Obstructions** | `5` | `5/5` `anomaly_detected` — `12.63 cm` (`23.3 σ`), `13.71 cm` (`9.5 σ`), `18.77 cm` (`6.2 σ`), `20.21 cm` (`12.6 σ`, `31.05 dB`), `29.23 cm` (`7.7 σ`, **`40.84 dB`** cancel) |
+| **Clean Empty Controls** | `5` | `3/5` `no_detectable_anomaly` (**`0/5` internal false positives**; `3/5` `Clear`, `1/5` `anomaly_suspected` Far-End Change Noted, `1/5` gated `inconclusive` at `11.30 dB` under `alpha=0.163`; `11.30–30.25 dB` cancel) |
+| **Interior Obstructions** | `5` | `4/4` quality-passing localized (`13.71 cm` `17.6 σ`, `18.77 cm` `6.2 σ`, `20.21 cm` `12.6 σ` `30.67 dB`, `29.23 cm` `7.7 σ` **`41.27 dB`** cancel); `1` gated `inconclusive` (`11.85 dB < 12.0 dB`) |
 | **Near-End Dead Zone** | `2` | `2/2` flagged **`CHECK NEAR END`** — `~3 cm` plastic plug (**`95.5%`** far-end attenuation, `13.2 σ`) & `~5 cm` dense block (`15.5 σ` @ `~6.1 cm`) |
 | **Far-End Exit Zone** | `3` | `3/3` flagged **`CHECK FAR END`** — `36.8%` & `41.0%` far-end attenuation + `10.1 σ` exit-zone change |
-| **Fault Rejection Gates** | `3` | `3/3` honestly rejected as `inconclusive` (`RETRY`) — shifted fixture (`0/5` sweeps), standing-wave ring (`8.66 dB`), Sweep-0 tap (`4/5` agreement) |
+| **Fault Rejection Gates** | `3` | `3/3` honestly rejected as `inconclusive` (`RETRY`) — shifted fixture (`0/5` sweeps), standing-wave ring (`11.28 dB`), Sweep-0 tap (`4/5` agreement) |
 
 ## Pending Physical Validation
 

@@ -656,7 +656,11 @@ def analyze_scan(
         spread = cand.sweep_spread_cm if cand.sweep_spread_cm is not None else 999.0
         # Verify raw scan has non-trivial energy near the candidate (not pure baseline dropout)
         win_mask = np.abs(distance_cm - cand.distance_cm) <= max(nominal_resolution_cm, 4.0)
-        raw_scan_env = float(np.max(compute_envelope(h_scan[win_mask], det_cfg.use_hilbert_envelope)))
+        raw_scan_env = (
+            float(np.max(compute_envelope(h_scan[win_mask], det_cfg.use_hilbert_envelope)))
+            if np.any(win_mask)
+            else 0.0
+        )
         if (
             agree >= det_cfg.min_sweep_agreement_fraction
             and spread <= det_cfg.max_repeatability_spread_cm

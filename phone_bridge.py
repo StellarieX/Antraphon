@@ -414,49 +414,62 @@ async function captureFullDuplex(playbackFloat32, sampleRate) {{
   if (ctx.state !== 'running') {{
     await ctx.resume();
   }}
-  const sourceNode = ctx.createMediaStreamSource(micStream);
   const chunks = [];
   let totalFrames = 0;
   let peakAbs = 0;
-
-  // Use ScriptProcessorNode directly: iOS Safari's Blob AudioWorklet often delivers all-zero input frames
-  const sp = ctx.createScriptProcessor(4096, 1, 1);
   let recording = true;
-  sp.onaudioprocess = (ev) => {{
-    if (!recording) return;
-    const ch0 = ev.inputBuffer.getChannelData(0);
-    const copy = new Float32Array(ch0.length);
-    for (let i = 0; i < ch0.length; i++) {{
-      const v = ch0[i];
-      copy[i] = v;
-      const a = Math.abs(v);
-      if (a > peakAbs) peakAbs = a;
+  let sourceNode = null;
+  let sp = null;
+  let tinyGain = null;
+  let player = null;
+
+  try {{
+    sourceNode = ctx.createMediaStreamSource(micStream);
+    // Use ScriptProcessorNode directly: iOS Safari's Blob AudioWorklet often delivers all-zero input frames
+    sp = ctx.createScriptProcessor(4096, 1, 1);
+    sp.onaudioprocess = (ev) => {{
+      if (!recording) return;
+      const ch0 = ev.inputBuffer.getChannelData(0);
+      const copy = new Float32Array(ch0.length);
+      for (let i = 0; i < ch0.length; i++) {{
+        const v = ch0[i];
+        copy[i] = v;
+        const a = Math.abs(v);
+        if (a > peakAbs) peakAbs = a;
+      }}
+      chunks.push(copy);
+      totalFrames += copy.length;
+    }};
+    sourceNode.connect(sp);
+    // Tiny non-zero gain (-100 dB, inaudible) prevents WebKit from pruning a 0-gain sink branch
+    tinyGain = ctx.createGain();
+    tinyGain.gain.value = 1e-5;
+    sp.connect(tinyGain);
+    tinyGain.connect(ctx.destination);
+
+    const playBuf = ctx.createBuffer(1, playbackFloat32.length, sampleRate);
+    playBuf.copyToChannel(playbackFloat32, 0);
+    player = ctx.createBufferSource();
+    player.buffer = playBuf;
+    player.connect(ctx.destination);
+
+    const durationMs = (playbackFloat32.length / sampleRate) * 1000;
+    const deadlineMs = performance.now() + durationMs + 900;
+    player.start(ctx.currentTime + 0.06);
+
+    while (totalFrames < playbackFloat32.length && performance.now() < deadlineMs) {{
+      await new Promise((resolve) => setTimeout(resolve, 30));
     }}
-    chunks.push(copy);
-    totalFrames += copy.length;
-  }};
-  sourceNode.connect(sp);
-  // Tiny non-zero gain (-100 dB, inaudible) prevents WebKit from pruning a 0-gain sink branch
-  const tinyGain = ctx.createGain();
-  tinyGain.gain.value = 1e-5;
-  sp.connect(tinyGain);
-  tinyGain.connect(ctx.destination);
-
-  const playBuf = ctx.createBuffer(1, playbackFloat32.length, sampleRate);
-  playBuf.copyToChannel(playbackFloat32, 0);
-  const player = ctx.createBufferSource();
-  player.buffer = playBuf;
-  player.connect(ctx.destination);
-
-  const durationMs = (playbackFloat32.length / sampleRate) * 1000;
-  player.start(ctx.currentTime + 0.06);
-
-  await new Promise((resolve) => setTimeout(resolve, durationMs + 250));
-  recording = false;
-  await new Promise((resolve) => setTimeout(resolve, 80));
-  sourceNode.disconnect();
-  sp.disconnect();
-  tinyGain.disconnect();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+  }} finally {{
+    recording = false;
+    try {{ if (sp) sp.onaudioprocess = null; }} catch (_) {{}}
+    try {{ if (player) player.stop(); }} catch (_) {{}}
+    try {{ if (player) player.disconnect(); }} catch (_) {{}}
+    try {{ if (sourceNode) sourceNode.disconnect(); }} catch (_) {{}}
+    try {{ if (sp) sp.disconnect(); }} catch (_) {{}}
+    try {{ if (tinyGain) tinyGain.disconnect(); }} catch (_) {{}}
+  }}
 
   const merged = new Float32Array(totalFrames);
   let offset = 0;
@@ -510,13 +523,29 @@ async function runCapture(action) {{
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || 'Server processing failed');
 
+    const reqFStart = Number(document.getElementById('fStart').value);
+    const reqFEnd = Number(document.getElementById('fEnd').value);
+    let clampedNote = '';
+    const retBand = (data.excitation && Number.isFinite(data.excitation.f_start_hz) && Number.isFinite(data.excitation.f_end_hz))
+      ? [Number(data.excitation.f_start_hz), Number(data.excitation.f_end_hz)]
+      : ((data.measurement && Array.isArray(data.measurement.chirp_band_hz) && data.measurement.chirp_band_hz.length === 2)
+          ? [Number(data.measurement.chirp_band_hz[0]), Number(data.measurement.chirp_band_hz[1])]
+          : null);
+    if (retBand && Number.isFinite(retBand[0]) && Number.isFinite(retBand[1])) {{
+      if (Math.abs(retBand[0] - reqFStart) > 0.5 || Math.abs(retBand[1] - reqFEnd) > 0.5) {{
+        document.getElementById('fStart').value = String(Math.round(retBand[0]));
+        document.getElementById('fEnd').value = String(Math.round(retBand[1]));
+        clampedNote = ` Band clamped to ${{Math.round(retBand[0])}}–${{Math.round(retBand[1])}} Hz for pipe diameter.`;
+      }}
+    }}
+
     if (action === 'coupling-check') {{
       const kind = data.good ? 'ok' : 'err';
       setStatus(kind, `Coupling ${{data.verdict}} · SNR: ${{data.direct_snr_db}} dB · Peak: ${{data.peak_abs}} · ${{data.advice}}`);
     }} else if (action === 'calibrate') {{
       calibrated = Boolean(data.valid);
       if (calibrated) {{
-        setStatus('ok', `Empty-pipe baseline calibrated. Cancellation: ${{data.quality_metrics.median_cancellation_db}} dB · SNR: ${{data.quality_metrics.direct_snr_db}} dB. Ready to scan.`);
+        setStatus('ok', `Empty-pipe baseline calibrated. Cancellation: ${{data.quality_metrics.median_cancellation_db}} dB · SNR: ${{data.quality_metrics.direct_snr_db}} dB. Ready to scan.${{clampedNote}}`);
       }} else {{
         setStatus('err', 'Calibration failed quality check: ' + (data.warnings || []).join('; '));
       }}
@@ -528,7 +557,7 @@ async function runCapture(action) {{
       }}
     }} else if (action === 'scan') {{
       await renderScanResult(data);
-      setStatus('ok', 'Scan complete! Mirrored live to desktop console.');
+      setStatus('ok', `Scan complete! Mirrored live to desktop console.${{clampedNote}}`);
     }}
   }} catch (err) {{
     setStatus('err', 'Error: ' + err.message);
@@ -624,6 +653,20 @@ apiFetch('/api/status').then(r => {{
 }}).then(st => {{
   if (st.calibrated) {{
     calibrated = true;
+    const syncField = (id, val) => {{
+      if (val !== undefined && val !== null && Number.isFinite(Number(val))) {{
+        const el = document.getElementById(id);
+        if (el) el.value = String(val);
+      }}
+    }};
+    syncField('lengthCm', st.length_cm);
+    syncField('diameterMm', st.diameter_mm);
+    syncField('standoffCm', st.standoff_cm);
+    syncField('tempC', st.temperature_c);
+    syncField('fStart', st.f_start_hz);
+    syncField('fEnd', st.f_end_hz);
+    syncField('reps', st.repetitions);
+    syncField('ampDbfs', st.amplitude_dbfs);
     document.getElementById('btnScan').disabled = false;
     document.getElementById('btnCap').disabled = false;
     setStatus('ok', `Active baseline loaded (L=${{st.length_cm}} cm, ${{st.sample_rate_hz}} Hz). Ready to scan or recalibrate.`);
@@ -726,6 +769,13 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
                         "calibrated": bool(compatible and cal.audio.host_api_name == "WebAudio-Safari"),
                         "calibration_id": cal.calibration_id,
                         "length_cm": cal.geometry.length_cm,
+                        "diameter_mm": cal.geometry.inner_diameter_mm,
+                        "standoff_cm": cal.geometry.standoff_cm,
+                        "temperature_c": cal.geometry.temperature_c,
+                        "f_start_hz": cal.excitation.f_start_hz,
+                        "f_end_hz": cal.excitation.f_end_hz,
+                        "repetitions": cal.excitation.repetitions,
+                        "amplitude_dbfs": cal.excitation.amplitude_dbfs,
                         "sample_rate_hz": cal.audio.sample_rate_hz,
                     },
                 )

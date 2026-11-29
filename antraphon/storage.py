@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import uuid
 import zipfile
@@ -37,6 +38,7 @@ def save_scan_artifacts(
     raw_audio: np.ndarray,
     ai_report: dict[str, Any] | None = None,
     plot_paths: dict[str, Path] | None = None,
+    update_latest: bool = True,
 ) -> Path:
     """Persist a completed scan with raw WAV, measurement packet, metadata, and optional report."""
     scan_dir = runs_dir / "scans" / result.scan_id
@@ -102,15 +104,16 @@ def save_scan_artifacts(
         audio_summary=audio_label,
     )
 
-    atomic_write_json(
-        runs_dir / "latest_scan.json",
-        {
-            "scan_id": result.scan_id,
-            "mode": result.mode,
-            "created_utc": replay_meta["created_utc"],
-            "scan_dir": str(scan_dir.relative_to(runs_dir)),
-        },
-    )
+    if update_latest:
+        atomic_write_json(
+            runs_dir / "latest_scan.json",
+            {
+                "scan_id": result.scan_id,
+                "mode": result.mode,
+                "created_utc": replay_meta["created_utc"],
+                "scan_dir": str(scan_dir.relative_to(runs_dir)),
+            },
+        )
 
     return scan_dir
 
@@ -272,8 +275,10 @@ def replay_saved_scan(
     clip_frac = float(np.mean(np.abs(mono) >= det_cfg.clip_threshold)) if len(mono) else 0.0
     is_silent = peak_abs < 1e-4 or rms < 1e-5
 
+    orig_scan_id = str(raw_meta.get("scan_id", scan_dir.name))
+    base_scan_id = re.sub(r"^(?:replay_)+", "", orig_scan_id) or scan_dir.name
     result = analyze_scan(
-        scan_id=f"replay_{raw_meta.get('scan_id', scan_dir.name)}",
+        scan_id=f"replay_{base_scan_id}",
         mode="replay",
         scan_agg=scan_agg,
         h_base=session.h_base,
@@ -320,8 +325,7 @@ def export_scan_bundle_zip(scan_dir: Path, output_zip: Path | None = None) -> Pa
     if not scan_dir.is_dir():
         raise FileNotFoundError(f"Scan directory does not exist: {scan_dir}")
     prompt_path = scan_dir / "FRONTIER_AI_PROMPT.txt"
-    if not prompt_path.is_file():
-        prompt_path.write_text(FRONTIER_AI_PROMPT, encoding="utf-8")
+    prompt_path.write_text(FRONTIER_AI_PROMPT, encoding="utf-8")
     zip_path = output_zip or (scan_dir / f"{scan_dir.name}_bundle.zip")
     with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for file_path in sorted(scan_dir.rglob("*")):

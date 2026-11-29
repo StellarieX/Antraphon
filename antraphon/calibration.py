@@ -351,8 +351,8 @@ def attach_cap_calibration(
     expected_t_cap = 2.0 * (loaded.geometry.length_m + loaded.geometry.standoff_m) / c
     # Search window around expected two-way far-end arrival allowing fixture offset / end correction
     search_margin_s = max(0.0025, 0.35 * expected_t_cap)
-    lo_t = max(0.0012, 0.55 * expected_t_cap)
-    hi_t = expected_t_cap + search_margin_s
+    lo_t = max(0.0005, 0.55 * expected_t_cap)
+    hi_t = max(lo_t + 0.0005, expected_t_cap + search_margin_s)
     mask = (loaded.time_s >= lo_t) & (loaded.time_s <= hi_t)
 
     warnings: list[str] = []

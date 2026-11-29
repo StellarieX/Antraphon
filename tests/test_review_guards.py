@@ -4,17 +4,31 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import json
+import threading
 import time
 import unittest
+import urllib.request
+import zipfile
 
 import numpy as np
 
 from antraphon.audio import play_and_record
-from antraphon.calibration import CalibrationSession, validate_calibration_compatibility
+from antraphon.calibration import (
+    CalibrationSession,
+    attach_cap_calibration,
+    build_open_calibration,
+    validate_calibration_compatibility,
+)
 from antraphon.config import DetectionConfig, ExcitationConfig, PipeGeometry
 from antraphon.detection import analyze_scan, fuse_bidirectional_scans, resample_baseline_for_temperature
 from antraphon.diagnostics import run_multimodal_diagnostics
-from antraphon.dsp import process_sweep_segments
+from antraphon.dsp import (
+    align_and_scale_sweep,
+    compute_direct_window_slice,
+    compute_stft_reflectogram,
+    process_sweep_segments,
+)
 from antraphon.excitation import build_playback_schedule, generate_excitation, segment_continuous_recording
 from antraphon.report import generate_inspection_report_html
 from antraphon.simulation import (
@@ -23,7 +37,15 @@ from antraphon.simulation import (
     make_synthetic_audio_config,
     synthesize_continuous_recording,
 )
-from antraphon.storage import append_verification_trial, load_verification_log
+from antraphon.storage import (
+    FRONTIER_AI_PROMPT,
+    append_verification_trial,
+    export_scan_bundle_zip,
+    load_verification_log,
+    replay_saved_scan,
+    save_scan_artifacts,
+)
+import phone_bridge
 
 
 class ReviewGuardTests(unittest.TestCase):
@@ -220,4 +242,243 @@ class ReviewGuardTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "timed out"):
             play_and_record(pb, audio_cfg, sd_module=sd, retry_fallback_on_duplex_error=False, timeout_s=0.1)
         self.assertTrue(sd.stopped)
+
+    def test_cancellation_db_is_scale_invariant_to_gain_alpha(self) -> None:
+        fs = 48000
+        n = 2000
+        time_s = (np.arange(n, dtype=np.float64) - 240) / fs
+        direct_slice = compute_direct_window_slice(time_s, pre_ms=1.5, post_ms=2.5)
+        ref_ir = np.exp(-0.5 * (time_s / 0.0003) ** 2) * np.cos(2 * np.pi * 2500.0 * time_s)
+        rng = np.random.default_rng(7)
+        perturbation = np.zeros_like(ref_ir)
+        perturbation[direct_slice] = 0.05 * rng.standard_normal(len(ref_ir[direct_slice]))
+
+        results = []
+        for alpha in (0.2, 1.0, 4.0):
+            scaled_ir = alpha * (ref_ir + perturbation)
+            aligned = align_and_scale_sweep(
+                ir=scaled_ir,
+                time_s=time_s,
+                ref_ir=ref_ir,
+                direct_slice=direct_slice,
+                sweep_index=0,
+                gain_bounds=(0.1, 10.0),
+                fs=fs,
+            )
+            results.append(aligned)
+
+        c_low, c_unit, c_high = (r.cancellation_db for r in results)
+        self.assertAlmostEqual(c_low, c_unit, delta=0.05)
+        self.assertAlmostEqual(c_high, c_unit, delta=0.05)
+
+    def test_short_pipe_rigid_cap_anchor_detected(self) -> None:
+        geom = PipeGeometry(length_cm=18.0, inner_diameter_mm=25.0, temperature_c=25.0)
+        exc = ExcitationConfig.for_geometry(geom, sample_rate_hz=48000, repetitions=3)
+        det = DetectionConfig.for_geometry(geom)
+        sweep = generate_excitation(exc)
+        sched = build_playback_schedule(sweep, repetitions=exc.repetitions, output_channels=1)
+        audio_cfg = make_synthetic_audio_config(sample_rate_hz=48000)
+
+        empty_rec = synthesize_continuous_recording(
+            sweep=sweep,
+            schedule=sched,
+            scenario=SyntheticPipeScenario(geometry=geom, obstructions=[], noise_std=0.0005, seed=21),
+        )
+        cap_rec = synthesize_continuous_recording(
+            sweep=sweep,
+            schedule=sched,
+            scenario=SyntheticPipeScenario(
+                geometry=geom,
+                obstructions=[SyntheticEcho(distance_cm=geom.length_cm, amplitude=0.35)],
+                noise_std=0.0005,
+                seed=22,
+            ),
+        )
+        with TemporaryDirectory() as directory:
+            runs_dir = Path(directory)
+            open_session, _ = build_open_calibration(
+                raw_audio=empty_rec[:, None].astype(np.float32),
+                selected_mono=empty_rec,
+                schedule=sched,
+                sweep=sweep,
+                audio_cfg=audio_cfg,
+                geometry=geom,
+                det_cfg=det,
+                runs_dir=runs_dir,
+                mode="synthetic",
+                activate=True,
+            )
+            _, cap_data = attach_cap_calibration(
+                open_session=open_session,
+                raw_audio=cap_rec[:, None].astype(np.float32),
+                selected_mono=cap_rec,
+                schedule=sched,
+                sweep=sweep,
+                audio_cfg=audio_cfg,
+                det_cfg=det,
+                runs_dir=runs_dir,
+                activate=True,
+            )
+        self.assertTrue(cap_data.cap_valid)
+        expected_t_cap = 2.0 * geom.length_m / geom.sound_speed_m_s
+        self.assertAlmostEqual(cap_data.t_cap_s, expected_t_cap, delta=0.0006)
+
+    def test_replay_prefix_deduplication_latest_guard_and_prompt_refresh(self) -> None:
+        geom = PipeGeometry(length_cm=50.0, inner_diameter_mm=25.0, temperature_c=25.0)
+        exc = ExcitationConfig.for_geometry(geom, sample_rate_hz=48000, repetitions=5)
+        det = DetectionConfig.for_geometry(geom)
+        sweep = generate_excitation(exc)
+        sched = build_playback_schedule(sweep, repetitions=exc.repetitions, output_channels=1)
+        audio_cfg = make_synthetic_audio_config(sample_rate_hz=48000)
+
+        base_rec = synthesize_continuous_recording(
+            sweep=sweep,
+            schedule=sched,
+            scenario=SyntheticPipeScenario(geometry=geom, obstructions=[], noise_std=0.0005, seed=31),
+        )
+        scan_rec = synthesize_continuous_recording(
+            sweep=sweep,
+            schedule=sched,
+            scenario=SyntheticPipeScenario(
+                geometry=geom,
+                obstructions=[SyntheticEcho(distance_cm=22.0, amplitude=0.22)],
+                noise_std=0.0005,
+                seed=32,
+            ),
+        )
+        with TemporaryDirectory() as directory:
+            runs_dir = Path(directory)
+            cal_session, _ = build_open_calibration(
+                raw_audio=base_rec[:, None].astype(np.float32),
+                selected_mono=base_rec,
+                schedule=sched,
+                sweep=sweep,
+                audio_cfg=audio_cfg,
+                geometry=geom,
+                det_cfg=det,
+                runs_dir=runs_dir,
+                mode="synthetic",
+                activate=True,
+            )
+            segs = segment_continuous_recording(scan_rec, sched)
+            scan_agg, _ = process_sweep_segments(
+                segments=segs,
+                sweep=sweep,
+                det_cfg=det,
+                ref_ir=cal_session.h_base,
+                window_post_s=cal_session.window_post_s,
+                window_pre_s=cal_session.window_pre_s,
+            )
+            assert cal_session.h_base is not None and cal_session.baseline_mad is not None
+            res1 = analyze_scan(
+                scan_id="scan_test_001",
+                mode="synthetic",
+                scan_agg=scan_agg,
+                h_base=cal_session.h_base,
+                baseline_mad=cal_session.baseline_mad,
+                geometry=geom,
+                excitation=exc,
+                det_cfg=det,
+            )
+            scan_dir1 = save_scan_artifacts(
+                runs_dir, res1, cal_session, scan_rec[:, None].astype(np.float32), update_latest=True
+            )
+            save_scan_artifacts(
+                runs_dir,
+                replace(res1, scan_id="scan_other_002"),
+                cal_session,
+                scan_rec[:, None].astype(np.float32),
+                update_latest=False,
+            )
+            latest_meta = json.loads((runs_dir / "latest_scan.json").read_text(encoding="utf-8"))
+            self.assertEqual(latest_meta["scan_id"], "scan_test_001")
+
+            (scan_dir1 / "FRONTIER_AI_PROMPT.txt").write_text("STALE_PROMPT", encoding="utf-8")
+            zip_path = export_scan_bundle_zip(scan_dir1)
+            with zipfile.ZipFile(zip_path) as zf:
+                self.assertEqual(zf.read("FRONTIER_AI_PROMPT.txt").decode("utf-8"), FRONTIER_AI_PROMPT)
+
+            rep1, rep1_sess, rep1_raw = replay_saved_scan(scan_dir1, runs_dir=runs_dir)
+            self.assertEqual(rep1.scan_id, "replay_scan_test_001")
+            rep1_dir = save_scan_artifacts(
+                runs_dir, rep1, rep1_sess, rep1_raw, update_latest=False
+            )
+            rep2, _, _ = replay_saved_scan(rep1_dir, runs_dir=runs_dir)
+            self.assertEqual(rep2.scan_id, "replay_scan_test_001")
+
+    def test_phone_bridge_status_returns_full_calibration_fields(self) -> None:
+        geom = PipeGeometry(length_cm=65.0, inner_diameter_mm=50.0, standoff_cm=3.0, temperature_c=23.5)
+        exc = ExcitationConfig.for_geometry(geom, sample_rate_hz=48000, repetitions=4)
+        det = DetectionConfig.for_geometry(geom, webaudio=True)
+        sweep = generate_excitation(exc)
+        sched = build_playback_schedule(sweep, repetitions=exc.repetitions, output_channels=1)
+        audio_cfg = phone_bridge._make_phone_audio_config(48000, {})
+        base_rec = synthesize_continuous_recording(
+            sweep=sweep,
+            schedule=sched,
+            scenario=SyntheticPipeScenario(geometry=geom, obstructions=[], noise_std=0.0005, seed=41),
+        )
+        with TemporaryDirectory() as directory:
+            runs_dir = Path(directory)
+            build_open_calibration(
+                raw_audio=base_rec[:, None].astype(np.float32),
+                selected_mono=base_rec,
+                schedule=sched,
+                sweep=sweep,
+                audio_cfg=audio_cfg,
+                geometry=geom,
+                det_cfg=det,
+                runs_dir=runs_dir,
+                mode="live",
+                activate=True,
+            )
+
+            class _Handler(phone_bridge.PhoneBridgeHandler):
+                pass
+
+            _Handler.runs_dir = runs_dir
+            _Handler.pairing_token = "unit-test-token"
+            httpd = phone_bridge.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/status",
+                    headers={"Authorization": "Bearer unit-test-token"},
+                )
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=2.0)
+
+        self.assertTrue(payload["calibrated"])
+        self.assertEqual(payload["length_cm"], 65.0)
+        self.assertEqual(payload["diameter_mm"], 50.0)
+        self.assertEqual(payload["standoff_cm"], 3.0)
+        self.assertEqual(payload["temperature_c"], 23.5)
+        self.assertEqual(payload["f_start_hz"], exc.f_start_hz)
+        self.assertEqual(payload["f_end_hz"], exc.f_end_hz)
+        self.assertEqual(payload["repetitions"], 4)
+        self.assertEqual(payload["amplitude_dbfs"], exc.amplitude_dbfs)
+
+    def test_defensive_empty_segments_and_short_stft_guards(self) -> None:
+        geom = PipeGeometry(length_cm=50.0, inner_diameter_mm=25.0)
+        exc = ExcitationConfig.for_geometry(geom, sample_rate_hz=48000, repetitions=3)
+        det = DetectionConfig.for_geometry(geom)
+        sweep = generate_excitation(exc)
+
+        with self.assertRaisesRegex(ValueError, "No sweep segments"):
+            process_sweep_segments([], sweep=sweep, det_cfg=det)
+
+        with self.assertRaisesRegex(ValueError, "Signal too short"):
+            compute_stft_reflectogram(
+                np.zeros(3, dtype=np.float64),
+                np.zeros(3, dtype=np.float64),
+                sample_rate_hz=48000,
+                time_to_distance_cm=lambda t: t * 17171.0,
+            )
+
 

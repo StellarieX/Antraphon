@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import html
 import io
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +82,7 @@ def _init_state() -> None:
         "ai_opt_in": False,
         "iphone_mirror_enabled": True,
         "last_synced_scan_id": None,
+        "flash_notice": None,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -529,10 +532,12 @@ def _render_masthead(
     )
     telemetry_html = ""
     if hw_line:
+        safe_hw = html.escape(str(hw_line))
+        safe_spec = html.escape(str(spec_line or ""))
         telemetry_html = (
             f'<div class="ap-telemetry">'
-            f'<div class="ap-hw">{hw_line}</div>'
-            f'<div>{spec_line or ""}</div>'
+            f'<div class="ap-hw">{safe_hw}</div>'
+            f"<div>{safe_spec}</div>"
             f"</div>"
         )
     st.markdown(
@@ -599,14 +604,19 @@ def _render_results() -> None:
         title = "Inconclusive Measurement"
         value_txt = "RETRY"
 
+    safe_kicker = html.escape(
+        f"{result.mode.upper()} · {result.scan_id} · {result.range_origin_mode.replace('_', ' ')}"
+    )
+    safe_title = html.escape(title)
+    safe_val = html.escape(value_txt)
     st.markdown(
         f"""
         <div class="ap-result-banner {banner_cls}">
             <div>
-                <div class="ap-result-kicker">{result.mode.upper()} · {result.scan_id} · {result.range_origin_mode.replace('_', ' ')}</div>
-                <div class="ap-result-title">{title}</div>
+                <div class="ap-result-kicker">{safe_kicker}</div>
+                <div class="ap-result-title">{safe_title}</div>
             </div>
-            <div class="ap-result-value">{value_txt}</div>
+            <div class="ap-result-value">{safe_val}</div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -622,25 +632,30 @@ def _render_results() -> None:
     cancel_str = f"{cancel_val:.1f} dB" if isinstance(cancel_val, (int, float)) else "—"
     kept = result.quality_metrics.get("kept_sweeps", "—")
     total = result.quality_metrics.get("total_sweeps", "—")
+    safe_occ = html.escape(str(occ_str))
+    safe_spread = html.escape(str(spread_str))
+    safe_cancel = html.escape(str(cancel_str))
+    safe_kept = html.escape(str(kept))
+    safe_total = html.escape(str(total))
 
     st.markdown(
         f"""
         <div class="ap-metrics-grid">
             <div class="ap-metric">
                 <div class="ap-metric-label">Occlusion Indicator</div>
-                <div class="ap-metric-val" style="font-size:0.92rem;">{occ_str}</div>
+                <div class="ap-metric-val" style="font-size:0.92rem;">{safe_occ}</div>
             </div>
             <div class="ap-metric">
                 <div class="ap-metric-label">Sweep Spread</div>
-                <div class="ap-metric-val">{spread_str}</div>
+                <div class="ap-metric-val">{safe_spread}</div>
             </div>
             <div class="ap-metric">
                 <div class="ap-metric-label">Direct Cancellation</div>
-                <div class="ap-metric-val">{cancel_str}</div>
+                <div class="ap-metric-val">{safe_cancel}</div>
             </div>
             <div class="ap-metric">
                 <div class="ap-metric-label">Sweeps Accepted</div>
-                <div class="ap-metric-val">{kept} / {total}</div>
+                <div class="ap-metric-val">{safe_kept} / {safe_total}</div>
             </div>
         </div>
         """,
@@ -910,21 +925,23 @@ def _render_results() -> None:
             cached = rep.to_dict()
             cached_reports[result.scan_id] = cached
 
+        if scan_dir and scan_dir.is_dir():
+            rep_html_path = scan_dir / "inspection_report.html"
+            if not rep_html_path.is_file():
+                generate_inspection_report_html(
+                    packet=packet,
+                    diagnostics=cached,
+                    plot_paths=plots,
+                    out_path=rep_html_path,
+                    calibration_id=session.calibration_id,
+                    audio_summary=f"{session.audio.input_name} -> {session.audio.output_name}",
+                )
+
         c_sum, c_zip, c_rep = st.columns([2.2, 1.0, 0.9], vertical_alignment="center")
         with c_sum:
             st.write(cached["summary"])
         with c_zip:
             if scan_dir and scan_dir.is_dir():
-                rep_html_path = scan_dir / "inspection_report.html"
-                if not rep_html_path.is_file():
-                    generate_inspection_report_html(
-                        packet=packet,
-                        diagnostics=cached,
-                        plot_paths=plots,
-                        out_path=rep_html_path,
-                        calibration_id=session.calibration_id,
-                        audio_summary=f"{session.audio.input_name} -> {session.audio.output_name}",
-                    )
                 zip_path = export_scan_bundle_zip(scan_dir)
                 st.download_button(
                     label="Export ZIP (For AI)",
@@ -1044,6 +1061,24 @@ def main() -> None:
             st.error(f"Audio negotiation failed: {exc} (fallback also failed: {fallback_exc})")
             return
 
+    preview_geometry = PipeGeometry(
+        length_cm=50.0,
+        inner_diameter_mm=diameter_mm,
+        standoff_cm=standoff_cm,
+        temperature_c=temp_c,
+        temperature_assumed=False,
+        fixture_id="default",
+    )
+    preview_exc_cfg = ExcitationConfig.for_geometry(
+        geometry=preview_geometry,
+        sample_rate_hz=audio_cfg.sample_rate_hz,
+        method=method,  # type: ignore[arg-type]
+        f_start_hz=f_start,
+        f_end_hz=f_end,
+        repetitions=repetitions,
+        amplitude_dbfs=amp_dbfs,
+    )
+
     active_cal, cal_err = _try_load_active_calibration()
     is_iphone_mirror = bool(
         active_cal is not None and active_cal.valid and active_cal.audio.host_api_name == "WebAudio-Safari"
@@ -1063,7 +1098,8 @@ def main() -> None:
             hw_line=f"{audio_cfg.input_name} → {audio_cfg.output_name}",
             spec_line=(
                 f"{audio_cfg.sample_rate_hz / 1000:.1f} kHz · {diameter_mm:.0f} mm ID · "
-                f"{f_start / 1000:.1f}–{f_end / 1000:.1f} kHz {method.upper()} · {temp_c:.0f} °C"
+                f"{preview_exc_cfg.f_start_hz / 1000:.1f}–{preview_exc_cfg.f_end_hz / 1000:.1f} kHz "
+                f"{preview_exc_cfg.method.upper()} · {temp_c:.0f} °C"
             ),
         )
     if audio_fallback_note:
@@ -1148,17 +1184,19 @@ def main() -> None:
                 unsafe_allow_html=True,
             )
         elif active_cal is not None and compat_reasons:
+            safe_reason = html.escape(str(compat_reasons[0]))
             st.markdown(
                 f'<div class="ap-status-bar">'
-                f'<span><span class="ap-dot ap-dot-warn"></span>Settings changed — recalibrate empty pipe ({compat_reasons[0]})</span>'
+                f'<span><span class="ap-dot ap-dot-warn"></span>Settings changed — recalibrate empty pipe ({safe_reason})</span>'
                 f'<span class="ap-mono">RECALIBRATE</span>'
                 f"</div>",
                 unsafe_allow_html=True,
             )
         elif cal_err:
+            safe_cal_err = html.escape(str(cal_err))
             st.markdown(
                 f'<div class="ap-status-bar">'
-                f'<span><span class="ap-dot ap-dot-warn"></span>{cal_err}</span>'
+                f'<span><span class="ap-dot ap-dot-warn"></span>{safe_cal_err}</span>'
                 f'<span class="ap-mono">CHECK BASELINE</span>'
                 f"</div>",
                 unsafe_allow_html=True,
@@ -1171,6 +1209,18 @@ def main() -> None:
                 "</div>",
                 unsafe_allow_html=True,
             )
+
+    flash = st.session_state.pop("flash_notice", None)
+    if flash:
+        flash_level, flash_msg = flash
+        if flash_level == "error":
+            st.error(flash_msg)
+        elif flash_level == "warning":
+            st.warning(flash_msg)
+        elif flash_level == "success":
+            st.success(flash_msg)
+        else:
+            st.info(flash_msg)
 
     # Step 1 handler: Calibrate Empty Pipe
     if cal_clicked:
@@ -1208,9 +1258,18 @@ def main() -> None:
                     activate=True,
                 )
             if not session.valid:
-                st.error("Baseline failed quality gates: " + "; ".join(session.warnings))
+                st.session_state["flash_notice"] = (
+                    "error",
+                    "Baseline failed quality gates: " + "; ".join(session.warnings),
+                )
+            else:
+                cancel_db = session.quality_metrics.get("median_cancellation_db", 0.0)
+                st.session_state["flash_notice"] = (
+                    "success",
+                    f"Empty-pipe baseline calibrated ({cancel_db:.1f} dB cancellation).",
+                )
         except Exception as exc:
-            st.error(f"Calibration error: {exc}")
+            st.session_state["flash_notice"] = ("error", f"Calibration error: {exc}")
         finally:
             st.session_state["scan_in_progress"] = False
         st.rerun()
@@ -1220,7 +1279,7 @@ def main() -> None:
         st.session_state["scan_in_progress"] = True
         try:
             with st.spinner("Playing sweep and measuring pipe reflections..."):
-                scan_det_cfg = DetectionConfig.for_geometry(active_cal.geometry)
+                scan_det_cfg = DetectionConfig.for_geometry(geometry)
                 sweep = generate_excitation(active_cal.excitation)
                 schedule = build_playback_schedule(
                     sweep,
@@ -1275,11 +1334,12 @@ def main() -> None:
                     extra_warnings=neg_warnings + band_advisory(active_cal.excitation, geometry),
                     baseline_temperature_c=active_cal.geometry.temperature_c,
                 )
+                scan_session = replace(active_cal, geometry=geometry)
                 scan_dir = RUNS_DIR / "scans" / scan_id
-                plots = generate_all_scan_plots(result, active_cal.geometry, active_cal.excitation, scan_dir)
-                save_scan_artifacts(RUNS_DIR, result, active_cal, capture.raw_audio, plot_paths=plots)
+                plots = generate_all_scan_plots(result, geometry, scan_session.excitation, scan_dir)
+                save_scan_artifacts(RUNS_DIR, result, scan_session, capture.raw_audio, plot_paths=plots)
                 st.session_state["last_result"] = result
-                st.session_state["last_session"] = active_cal
+                st.session_state["last_session"] = scan_session
                 st.session_state["last_plots"] = plots
                 st.session_state["last_scan_dir"] = scan_dir
         except Exception as exc:
@@ -1308,7 +1368,7 @@ def main() -> None:
                 key="adv_in_dev",
             )
             st.number_input("Inner Diameter (mm)", 5.0, 300.0, diameter_mm, 1.0, key="adv_diameter_mm")
-            st.number_input("Sweep Start (Hz)", 200.0, 6000.0, f_start, 100.0, key="adv_f_start")
+            st.number_input("Sweep Start (Hz)", 50.0, 6000.0, max(50.0, min(6000.0, f_start)), 50.0, key="adv_f_start")
             st.slider("Sweep Level (dBFS)", -24.0, -6.0, amp_dbfs, 1.0, key="adv_amp_dbfs")
         with a2:
             st.selectbox(
@@ -1319,7 +1379,7 @@ def main() -> None:
                 key="adv_out_dev",
             )
             st.number_input("Standoff Length S (cm)", 0.0, 200.0, standoff_cm, 1.0, key="adv_standoff_cm")
-            st.number_input("Sweep End (Hz)", 1000.0, 12000.0, f_end, 100.0, key="adv_f_end")
+            st.number_input("Sweep End (Hz)", 300.0, 12000.0, max(300.0, min(12000.0, f_end)), 100.0, key="adv_f_end")
             st.slider("Sweep Repetitions", 3, 9, repetitions, key="adv_repetitions")
 
         t1, t2, t3 = st.columns(3)
@@ -1358,11 +1418,17 @@ def main() -> None:
                             activate=True,
                         )
                     if cap_data.cap_valid:
-                        st.success(f"Cap anchor locked at t_cap = {cap_data.t_cap_s * 1000:.2f} ms.")
+                        st.session_state["flash_notice"] = (
+                            "success",
+                            f"Cap anchor locked at t_cap = {cap_data.t_cap_s * 1000:.2f} ms.",
+                        )
                     else:
-                        st.warning("Cap response weak; retained open-pipe baseline without cap anchor.")
+                        st.session_state["flash_notice"] = (
+                            "warning",
+                            "Cap response weak; retained open-pipe baseline without cap anchor.",
+                        )
                 except Exception as exc:
-                    st.error(f"Cap calibration failed: {exc}")
+                    st.session_state["flash_notice"] = ("error", f"Cap calibration failed: {exc}")
                 finally:
                     st.session_state["scan_in_progress"] = False
                 st.rerun()
@@ -1398,14 +1464,25 @@ def main() -> None:
                 pick = st.selectbox("Replay Recorded Scan", saved_scans, format_func=lambda p: p.name)
             with r2:
                 if st.button("Replay", width="stretch"):
-                    result, session, raw_audio = replay_saved_scan(pick, runs_dir=RUNS_DIR)
-                    out_dir = RUNS_DIR / "scans" / result.scan_id
-                    plots = generate_all_scan_plots(result, session.geometry, session.excitation, out_dir)
-                    save_scan_artifacts(RUNS_DIR, result, session, raw_audio, plot_paths=plots)
-                    st.session_state["last_result"] = result
-                    st.session_state["last_session"] = session
-                    st.session_state["last_plots"] = plots
-                    st.session_state["last_scan_dir"] = out_dir
+                    try:
+                        result, session, raw_audio = replay_saved_scan(pick, runs_dir=RUNS_DIR)
+                        out_dir = RUNS_DIR / "scans" / result.scan_id
+                        plots = generate_all_scan_plots(result, session.geometry, session.excitation, out_dir)
+                        save_scan_artifacts(
+                            RUNS_DIR,
+                            result,
+                            session,
+                            raw_audio,
+                            plot_paths=plots,
+                            update_latest=False,
+                        )
+                        st.session_state["last_result"] = result
+                        st.session_state["last_session"] = session
+                        st.session_state["last_plots"] = plots
+                        st.session_state["last_scan_dir"] = out_dir
+                        st.session_state["flash_notice"] = ("success", f"Replayed {result.scan_id}.")
+                    except Exception as exc:
+                        st.session_state["flash_notice"] = ("error", f"Replay failed: {exc}")
                     st.rerun()
 
 

@@ -3,6 +3,7 @@
 const scanVerdicts = {
   no_detectable_anomaly: "No detectable anomaly",
   anomaly_detected: "Anomaly detected",
+  anomaly_suspected: "Anomaly suspected",
   inconclusive: "Inconclusive",
 };
 const { lengthCm: pipeLengthCm, stepCm, nearEndCm, farEndStartCm, soundSpeedMps, traces } = reflectogramDemo;
@@ -123,9 +124,10 @@ function cacheSignalTrace() {
   area.closePath();
   let peak = null;
   if (locationCm !== null) {
-    const lowerSample = Math.floor(locationCm / stepCm);
+    const lowerSample = Math.max(0, Math.min(ratios.length - 1, Math.floor(locationCm / stepCm)));
+    const upperSample = Math.min(lowerSample + 1, ratios.length - 1);
     const fraction = locationCm / stepCm - lowerSample;
-    const amplitude = ratios[lowerSample] + fraction * (ratios[lowerSample + 1] - ratios[lowerSample]);
+    const amplitude = ratios[lowerSample] + fraction * (ratios[upperSample] - ratios[lowerSample]);
     peak = { x: position(locationCm), y: level(amplitude), label: locationCm.toFixed(1) + " cm" };
   }
   cachedTrace = { trace, area, peak, stroke };
