@@ -17,7 +17,7 @@
   <a href="#key-capabilities">DSP &amp; Architecture</a> •
   <a href="#dual-end-acoustic-fusion">Dual-End Fusion</a> •
   <a href="#quick-start">Quick Start</a> •
-  <a href="#automated-tests">43 Automated Tests</a>
+  <a href="#automated-tests">47 Automated Tests</a>
 </p>
 
 ---
@@ -101,7 +101,7 @@ Single-ended acoustic reflectometry inherently has a near-end speaker-to-microph
 │   ├── diagnostics.py         # Structured AI measurement packet + optional vision adapter & offline fallback
 │   ├── simulation.py          # Deterministic seeded synthetic pipe simulator (for automated tests)
 │   └── storage.py             # Scan persistence, curves.npz, scorecard log, isolated replay & ZIP export
-├── tests/                     # 43 deterministic pytest unit & integration tests
+├── tests/                     # 47 deterministic pytest unit & integration tests
 ├── docs/
 │   ├── ARCHITECTURE.md        # DSP mathematics, noise estimation, Dual-End Fusion & safety boundaries
 │   ├── BENCHMARKS.md          # Complete 18-run empirical hardware benchmark ledger & methodology
@@ -221,7 +221,7 @@ Drop the ZIP into any multimodal frontier model for deep inspection without requ
 python -m pytest -q
 ```
 
-Runs **43 deterministic automated tests** without audio hardware, covering:
+Runs **47 deterministic automated tests** without audio hardware, covering:
 - `44.1 kHz` / `48 kHz` lag-to-distance & cap-anchored range conversion (no double standoff subtraction)
 - Farina ESS self-convolution zero-lag normalization & negative-lag 2nd/3rd harmonic separation
 - Fractional-delay alignment vs. integer alignment, positive-peak preference & true polarity-inversion rejection

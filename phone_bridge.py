@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from dataclasses import replace
 from ipaddress import IPv4Address
 import json
 import secrets
@@ -1006,8 +1007,9 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
                         image_paths=[plots["diagnostic_sheet"]],
                         opt_in_external_upload=False,
                     )
+                    scan_session = replace(session, geometry=geometry)
                     save_scan_artifacts(
-                        self.runs_dir, result, session, raw_2d, report.to_dict(), plot_paths=plots
+                        self.runs_dir, result, scan_session, raw_2d, report.to_dict(), plot_paths=plots
                     )
                 self._send_json(
                     HTTPStatus.OK,

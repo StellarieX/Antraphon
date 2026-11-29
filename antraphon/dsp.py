@@ -590,7 +590,8 @@ def process_sweep_segments(
         cropped_irs.append(ir_win)
         rel_time_s = t_win
         # Estimate noise floor from pre-direct quiet margin
-        quiet_mask = t_win < -0.0015
+        quiet_cutoff_s = max(0.0015, 3.0 / max(sweep.config.effective_bandwidth_hz, 1.0))
+        quiet_mask = t_win < -quiet_cutoff_s
         if np.any(quiet_mask):
             q_mad = 1.4826 * float(np.median(np.abs(ir_win[quiet_mask] - np.median(ir_win[quiet_mask]))))
             noise_estimates.append(q_mad)

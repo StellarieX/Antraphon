@@ -415,20 +415,25 @@ def analyze_scan(
     if stream_flags:
         warnings.append(f"Audio stream status flags: {', '.join(stream_flags)}.")
 
-    # Compute direct peak & SNR from aligned scan vs pre-direct quiet noise
-    direct_mask = np.abs(time_s) <= 0.0025
-    direct_peak = float(np.max(np.abs(h_scan[direct_mask]))) if np.any(direct_mask) else 0.0
-    quiet_mask = time_s < -0.0015
-    if np.any(quiet_mask):
-        quiet_vals = h_scan[quiet_mask]
-        quiet_noise = 1.4826 * float(np.median(np.abs(quiet_vals - np.median(quiet_vals))))
-    else:
-        quiet_noise = 1e-6
-    direct_snr_db = 20.0 * math.log10(max(direct_peak, 1e-12) / max(quiet_noise, 1e-12))
-
     # Derive near-end exclusion zone from config + nominal resolution
     near_end_excl_cm = max(det_cfg.near_end_exclusion_cm, 1.5 * nominal_resolution_cm)
     far_end_start_cm = geometry.length_cm - max(det_cfg.far_end_margin_cm, 1.5 * nominal_resolution_cm)
+
+    # Compute direct peak & SNR from aligned scan vs signal-free quiet margin
+    quiet_cutoff_s = max(0.0015, 3.0 / max(excitation.effective_bandwidth_hz, 1.0))
+    direct_mask = np.abs(time_s) <= 0.0025
+    direct_peak = float(np.max(np.abs(h_scan[direct_mask]))) if np.any(direct_mask) else 0.0
+    quiet_mask = time_s < -quiet_cutoff_s
+    late_mask = distance_cm > (geometry.length_cm + max(20.0, 2.0 * nominal_resolution_cm))
+    if np.any(quiet_mask):
+        quiet_vals = h_scan[quiet_mask]
+        quiet_noise = 1.4826 * float(np.median(np.abs(quiet_vals - np.median(quiet_vals))))
+    elif np.any(late_mask):
+        late_vals = h_scan[late_mask]
+        quiet_noise = 1.4826 * float(np.median(np.abs(late_vals - np.median(late_vals))))
+    else:
+        quiet_noise = 1e-6
+    direct_snr_db = 20.0 * math.log10(max(direct_peak, 1e-12) / max(quiet_noise, 1e-12))
 
     # Estimate robust noise sigma from signal-free repeatability & quiet regions.
     # On short pipes (internal span <= 75 cm), a real obstruction plus its band-limited
@@ -441,7 +446,6 @@ def analyze_scan(
         if np.any(quiet_mask)
         else 0.0
     )
-    late_mask = distance_cm > (geometry.length_cm + 20.0)
     late_delta_sigma = (
         1.4826 * float(np.median(np.abs(h_delta[late_mask] - np.median(h_delta[late_mask]))))
         if np.any(late_mask)
@@ -450,7 +454,7 @@ def analyze_scan(
     if np.any(internal_mask):
         base_sigma = float(np.median(baseline_mad[internal_mask]))
         scan_sigma = float(np.median(scan_agg.mad[internal_mask]))
-        if internal_span_cm > 75.0:
+        if internal_span_cm > max(75.0, 12.0 * nominal_resolution_cm):
             delta_vals = h_delta[internal_mask]
             delta_sigma = 1.4826 * float(np.median(np.abs(delta_vals - np.median(delta_vals))))
         else:

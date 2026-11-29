@@ -4,6 +4,9 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import mock
+import argparse
 import json
 import threading
 import time
@@ -46,6 +49,7 @@ from antraphon.storage import (
     save_scan_artifacts,
 )
 import phone_bridge
+import probe
 
 
 class ReviewGuardTests(unittest.TestCase):
@@ -480,5 +484,283 @@ class ReviewGuardTests(unittest.TestCase):
                 sample_rate_hz=48000,
                 time_to_distance_cm=lambda t: t * 17171.0,
             )
+
+    def test_geometry_and_excitation_reject_non_finite_values(self) -> None:
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaisesRegex(ValueError, "finite"):
+                PipeGeometry(length_cm=bad, inner_diameter_mm=25.0).validate()
+            with self.assertRaisesRegex(ValueError, "finite"):
+                ExcitationConfig(f_start_hz=bad, f_end_hz=4800.0).validate()
+            with self.assertRaisesRegex(ValueError, "finite"):
+                phone_bridge._build_configs_from_qs({"fs": "48000", "length_cm": str(bad), "diameter_mm": "25"})
+
+    def test_wide_duct_does_not_self_mask_interior_obstruction(self) -> None:
+        geom = PipeGeometry(length_cm=300.0, inner_diameter_mm=200.0, temperature_c=20.0)
+        exc = ExcitationConfig.for_geometry(geom, sample_rate_hz=48000, repetitions=3)
+        det = DetectionConfig.for_geometry(geom)
+        sweep = generate_excitation(exc)
+        sched = build_playback_schedule(sweep, repetitions=exc.repetitions, output_channels=1)
+        audio_cfg = make_synthetic_audio_config(48000)
+
+        base_rec = synthesize_continuous_recording(
+            sweep=sweep,
+            schedule=sched,
+            scenario=SyntheticPipeScenario(geometry=geom, obstructions=[], noise_std=0.0004, seed=51),
+        )
+        scan_rec = synthesize_continuous_recording(
+            sweep=sweep,
+            schedule=sched,
+            scenario=SyntheticPipeScenario(
+                geometry=geom,
+                obstructions=[SyntheticEcho(distance_cm=150.0, amplitude=0.25)],
+                noise_std=0.0004,
+                seed=52,
+            ),
+        )
+        with TemporaryDirectory() as directory:
+            sess, _ = build_open_calibration(
+                raw_audio=base_rec[:, None].astype(np.float32),
+                selected_mono=base_rec,
+                schedule=sched,
+                sweep=sweep,
+                audio_cfg=audio_cfg,
+                geometry=geom,
+                det_cfg=det,
+                runs_dir=Path(directory),
+                mode="synthetic",
+                activate=False,
+            )
+        segs = segment_continuous_recording(scan_rec, sched)
+        assert sess.h_base is not None and sess.baseline_mad is not None
+        agg, _ = process_sweep_segments(
+            segs, sweep, det, ref_ir=sess.h_base, window_post_s=sess.window_post_s, window_pre_s=sess.window_pre_s
+        )
+        res = analyze_scan(
+            scan_id="wide_200mm",
+            mode="synthetic",
+            scan_agg=agg,
+            h_base=sess.h_base,
+            baseline_mad=sess.baseline_mad,
+            geometry=geom,
+            excitation=exc,
+            det_cfg=det,
+        )
+        self.assertEqual(res.dsp_status, "anomaly_detected")
+        self.assertIsNotNone(res.estimated_location_cm)
+        self.assertAlmostEqual(float(res.estimated_location_cm), 150.0, delta=15.0)
+
+    def test_probe_cli_record_calibrate_replay_and_synthetic_clamp(self) -> None:
+        audio_cfg = make_synthetic_audio_config(48000)
+        with TemporaryDirectory() as directory:
+            runs_dir = Path(directory)
+            # cmd_record must run without undefined variable errors
+            out_wav = runs_dir / "rec.wav"
+
+            def fake_play_and_record(playback_2d, _acfg):
+                mono = np.zeros(len(playback_2d), dtype=np.float64)
+                return SimpleNamespace(
+                    raw_audio=mono[:, None].astype(np.float32),
+                    selected_mono=mono,
+                    sample_rate_hz=48000,
+                    peak_abs=0.0,
+                    rms=0.0,
+                    clipping_fraction=0.0,
+                    is_clipped=False,
+                    is_silent=True,
+                    status_flags=[],
+                )
+
+            with (
+                mock.patch.object(probe, "negotiate_audio_config", return_value=(audio_cfg, [])),
+                mock.patch.object(probe, "play_and_record", side_effect=fake_play_and_record),
+            ):
+                rc_rec = probe.cmd_record(
+                    argparse.Namespace(
+                        input_id=0,
+                        output_id=0,
+                        exclusive=False,
+                        method="ess",
+                        f_start=1000.0,
+                        f_end=6000.0,
+                        duration=0.3,
+                        repetitions=1,
+                        amplitude_dbfs=-12.0,
+                        output=str(out_wav),
+                    )
+                )
+            self.assertEqual(rc_rec, 2)
+            self.assertTrue(out_wav.is_file())
+
+            # cmd_calibrate must clamp 6000 Hz to 110 mm plane-wave limit
+            cal_geom = PipeGeometry(200.0, 110.0, temperature_c=20.0)
+            cal_exc = ExcitationConfig.for_geometry(
+                cal_geom, sample_rate_hz=48000, f_start_hz=1000.0, f_end_hz=6000.0, repetitions=3
+            )
+            cal_sweep = generate_excitation(cal_exc)
+            cal_sched = build_playback_schedule(cal_sweep, repetitions=3, output_channels=1)
+            cal_mono = synthesize_continuous_recording(
+                cal_sweep,
+                cal_sched,
+                SyntheticPipeScenario(geometry=cal_geom, obstructions=[], noise_std=0.0004, seed=55),
+            )
+
+            def fake_cal_play_and_record(_playback_2d, _acfg):
+                return SimpleNamespace(
+                    raw_audio=cal_mono[:, None].astype(np.float32),
+                    selected_mono=cal_mono,
+                    sample_rate_hz=48000,
+                    peak_abs=float(np.max(np.abs(cal_mono))),
+                    rms=float(np.sqrt(np.mean(cal_mono**2))),
+                    clipping_fraction=0.0,
+                    is_clipped=False,
+                    is_silent=False,
+                    status_flags=[],
+                )
+
+            with (
+                mock.patch.object(probe, "negotiate_audio_config", return_value=(audio_cfg, [])),
+                mock.patch.object(probe, "play_and_record", side_effect=fake_cal_play_and_record),
+            ):
+                rc_cal = probe.cmd_calibrate(
+                    argparse.Namespace(
+                        runs_dir=str(runs_dir),
+                        length_cm=200.0,
+                        diameter_mm=110.0,
+                        standoff_cm=0.0,
+                        temp_c=20.0,
+                        fixture_id="default",
+                        input_id=0,
+                        output_id=0,
+                        output_channel=0,
+                        exclusive=False,
+                        method="ess",
+                        f_start=1000.0,
+                        f_end=6000.0,
+                        duration=0.8,
+                        repetitions=3,
+                        amplitude_dbfs=-12.0,
+                    )
+                )
+            self.assertEqual(rc_cal, 0)
+            manifest = json.loads((runs_dir / "active_calibration.json").read_text(encoding="utf-8"))
+            self.assertLessEqual(
+                manifest["excitation"]["f_end_hz"],
+                cal_geom.plane_wave_limit_hz,
+            )
+
+            # cmd_synthetic_demo on wide 110 mm pipe must succeed and clamp excitation
+            syn_runs = runs_dir / "syn"
+            rc_syn = probe.cmd_synthetic_demo(
+                argparse.Namespace(
+                    runs_dir=str(syn_runs),
+                    length_cm=200.0,
+                    diameter_mm=110.0,
+                    standoff_cm=0.0,
+                    obstruction_cm=100.0,
+                    reverberations=False,
+                    seed=100,
+                )
+            )
+            self.assertEqual(rc_syn, 0)
+            latest_before = json.loads((syn_runs / "latest_scan.json").read_text(encoding="utf-8"))
+
+            # cmd_replay must NOT overwrite latest_scan.json
+            with mock.patch.object(probe, "save_scan_artifacts", wraps=probe.save_scan_artifacts) as spy_save:
+                rc_rep = probe.cmd_replay(
+                    argparse.Namespace(
+                        runs_dir=str(syn_runs),
+                        wav=str(syn_runs / latest_before["scan_dir"]),
+                        enable_ai=False,
+                    )
+                )
+            self.assertEqual(rc_rep, 0)
+            self.assertFalse(spy_save.call_args.kwargs.get("update_latest", True))
+
+    def test_phone_bridge_scan_persists_scan_temperature_in_metadata(self) -> None:
+        geom_cal = PipeGeometry(
+            length_cm=50.0,
+            inner_diameter_mm=25.0,
+            standoff_cm=0.0,
+            temperature_c=25.0,
+            temperature_assumed=False,
+            fixture_id="iphone-webaudio",
+        )
+        geom_scan = PipeGeometry(
+            length_cm=50.0,
+            inner_diameter_mm=25.0,
+            standoff_cm=0.0,
+            temperature_c=26.0,
+            temperature_assumed=False,
+            fixture_id="iphone-webaudio",
+        )
+        exc = ExcitationConfig.for_geometry(geom_cal, sample_rate_hz=48000, f_start_hz=1000.0, f_end_hz=4800.0, repetitions=5)
+        det = DetectionConfig.for_geometry(geom_cal, webaudio=True)
+        sweep = generate_excitation(exc)
+        sched = build_playback_schedule(sweep, repetitions=exc.repetitions, output_channels=1)
+        audio_cfg = phone_bridge._make_phone_audio_config(48000, {})
+        base_rec = synthesize_continuous_recording(
+            sweep=sweep,
+            schedule=sched,
+            scenario=SyntheticPipeScenario(geometry=geom_cal, obstructions=[], noise_std=0.0004, seed=61),
+        )
+        scan_rec = synthesize_continuous_recording(
+            sweep=sweep,
+            schedule=sched,
+            scenario=SyntheticPipeScenario(
+                geometry=geom_scan,
+                obstructions=[SyntheticEcho(distance_cm=25.0, amplitude=0.25)],
+                noise_std=0.0004,
+                seed=62,
+            ),
+        )
+        with TemporaryDirectory() as directory:
+            runs_dir = Path(directory)
+            build_open_calibration(
+                raw_audio=base_rec[:, None].astype(np.float32),
+                selected_mono=base_rec,
+                schedule=sched,
+                sweep=sweep,
+                audio_cfg=audio_cfg,
+                geometry=geom_cal,
+                det_cfg=det,
+                runs_dir=runs_dir,
+                mode="live",
+                activate=True,
+            )
+
+            class _Handler(phone_bridge.PhoneBridgeHandler):
+                pass
+
+            _Handler.runs_dir = runs_dir
+            _Handler.pairing_token = "temp-token"
+            httpd = phone_bridge.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                qs = (
+                    f"fs=48000&length_cm=50&diameter_mm=25&standoff_cm=0&temp_c=26.0"
+                    f"&f_start={exc.f_start_hz}&f_end={exc.f_end_hz}&repetitions=5&amp_dbfs={exc.amplitude_dbfs}"
+                )
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/scan?{qs}",
+                    data=scan_rec.astype("<f4").tobytes(),
+                    headers={
+                        "Authorization": "Bearer temp-token",
+                        "Content-Type": "application/octet-stream",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=15.0) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=2.0)
+
+            scan_id = payload["measurement"]["scan_id"]
+            saved_meta = json.loads((runs_dir / "scans" / scan_id / "scan_metadata.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_meta["calibration_manifest"]["geometry"]["temperature_c"], 26.0)
+
 
 

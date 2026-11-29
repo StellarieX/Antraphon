@@ -201,7 +201,8 @@ def build_open_calibration(
     geometry.validate()
     if mode == "live":
         sweep.config.validate_for_geometry(geometry)
-    window_pre_s = 0.005
+    quiet_cutoff_s = max(0.0015, 3.0 / max(sweep.config.effective_bandwidth_hz, 1.0))
+    window_pre_s = max(0.005, min(0.025, quiet_cutoff_s + 0.0035))
     window_post_s = compute_window_post_s(geometry)
     segments = segment_continuous_recording(selected_mono, schedule)
 
@@ -227,7 +228,10 @@ def build_open_calibration(
 
     direct_mask = np.abs(agg.time_s) <= 0.0025
     direct_peak = float(np.max(np.abs(agg.h_median[direct_mask]))) if np.any(direct_mask) else 0.0
-    quiet_mask = agg.time_s < -0.0015
+    quiet_mask = agg.time_s < -quiet_cutoff_s
+    if not np.any(quiet_mask):
+        two_way_s = 2.0 * (geometry.length_m + geometry.standoff_m) / max(geometry.sound_speed_m_s, 1.0)
+        quiet_mask = agg.time_s > (two_way_s + 0.005)
     quiet_noise = (
         1.4826 * float(np.median(np.abs(agg.h_median[quiet_mask] - np.median(agg.h_median[quiet_mask]))))
         if np.any(quiet_mask)
