@@ -329,7 +329,7 @@ def negotiate_audio_config(
 def select_stable_input_channel(raw_audio_2d: np.ndarray) -> int:
     """Select the single most energetic non-clipped channel during calibration."""
     arr = np.asarray(raw_audio_2d, dtype=np.float64)
-    if arr.ndim == 1 or arr.shape[1] == 1:
+    if arr.size == 0 or arr.shape[0] == 0 or arr.ndim == 1 or arr.shape[1] == 1:
         return 0
     best_ch = 0
     best_score = -1.0
@@ -507,7 +507,9 @@ def load_wav(path: Path | str) -> tuple[np.ndarray, int]:
     """Load WAV as float64 preserving channel dimensions (1-D or 2-D)."""
     fs, data = wavfile.read(str(path))
     arr = np.asarray(data)
-    if np.issubdtype(arr.dtype, np.integer):
+    if arr.dtype == np.uint8:
+        arr_f64 = (arr.astype(np.float64) - 128.0) / 128.0
+    elif np.issubdtype(arr.dtype, np.integer):
         info = np.iinfo(arr.dtype)
         scale = float(max(abs(info.min), info.max))
         arr_f64 = arr.astype(np.float64) / scale

@@ -1,6 +1,6 @@
 # ANTRAPHON Empirical Hardware Benchmarks
 
-This document records the complete empirical hardware validation ledger for **ANTRAPHON** replayed deterministically against the current DSP engine (`47/47` automated tests passing).
+This document records the complete empirical hardware validation ledger for **ANTRAPHON** replayed deterministically against the current DSP engine (`51/51` automated tests passing).
 
 <p align="center">
   <picture>
@@ -42,7 +42,7 @@ All 18 hardware runs below were collected on a physical dry PVC pipe using a com
 | **Far-End Exit-Zone Advisory** | **3 / 3 flagged `anomaly_suspected`** | `CHECK FAR END`: `36.8%` & `41.0%` far-end attenuation + `10.1 σ` exit-zone change |
 | **Fault & Coupling Rejection** | **3 / 3 returned `inconclusive`** | Shifted fixture (`0/5` sweeps), standing-wave ring (`11.28 dB`), and Sweep-0 tap transient (`4/5` agreement) |
 | **Peak Direct-Path Cancellation** | **41.27 dB** | Sub-sample fractional-delay alignment (`155727Z_7731eb`) |
-| **Automated Software Test Suite** | **47 / 47 passing** | Deterministic `pytest` coverage across DSP, fusion, TLS pairing, temperature resampling, storage, and UI builders |
+| **Automated Software Test Suite** | **51 / 51 passing** | Deterministic `pytest` coverage across DSP, fusion, TLS pairing, temperature resampling, storage, and UI builders |
 
 ---
 
@@ -120,7 +120,7 @@ Objects sitting within the open-termination margin (`~43–50 cm`) perturb or at
 Raw audio recordings (`*.wav`, `*.npz`) are intentionally kept out of Git via `.gitignore`. To verify the deterministic DSP pipeline, synthetic benchmarks, or replay your own captured scans locally:
 
 ```bash
-# Run all 47 deterministic unit & integration tests (no audio hardware required)
+# Run all 51 deterministic unit & integration tests (no audio hardware required)
 python -m pytest -q
 
 # Run a deterministic synthetic obstruction benchmark with reverberations

@@ -71,6 +71,10 @@ def _draw_signed_reflectogram(
         if use_distance
         else ((result.time_s >= -0.002) & (result.time_s <= 0.04))
     )
+    if not np.any(mask) or len(result.h_base) == 0 or len(result.h_scan) == 0:
+        ax.text(0.5, 0.5, "No reflectogram samples in display window", ha="center", va="center", transform=ax.transAxes)
+        ax.set_title("1. Signed Reflectogram (Baseline vs. Current Scan)")
+        return
 
     norm = max(float(np.max(np.abs(result.h_base[mask]))), float(np.max(np.abs(result.h_scan[mask]))), 1e-9)
     ax.plot(x_vals[mask], result.h_base[mask] / norm, color="#6B7280", lw=1.0, alpha=0.8, label="Empty-pipe baseline")
@@ -105,6 +109,10 @@ def _draw_differential_reflectogram(
         if use_distance
         else ((result.time_s >= -0.002) & (result.time_s <= 0.04))
     )
+    if not np.any(mask) or len(result.h_delta_envelope) == 0:
+        ax.text(0.5, 0.5, "No differential samples in display window", ha="center", va="center", transform=ax.transAxes)
+        ax.set_title("2. Differential Reflectogram & Detection Envelope (Polarity shown; defect type unverified)")
+        return
 
     h_d = result.h_delta[mask]
     env = result.h_delta_envelope[mask]

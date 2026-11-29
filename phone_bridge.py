@@ -1009,7 +1009,13 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
                     )
                     scan_session = replace(session, geometry=geometry)
                     save_scan_artifacts(
-                        self.runs_dir, result, scan_session, raw_2d, report.to_dict(), plot_paths=plots
+                        self.runs_dir,
+                        result,
+                        scan_session,
+                        raw_2d,
+                        report.to_dict(),
+                        plot_paths=plots,
+                        baseline_temperature_c=session.geometry.temperature_c,
                     )
                 self._send_json(
                     HTTPStatus.OK,

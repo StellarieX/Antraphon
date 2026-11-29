@@ -172,8 +172,14 @@ class ExcitationConfig:
         for name, val in (("f_start_hz", f_start_hz), ("f_end_hz", f_end_hz), ("amplitude_dbfs", amplitude_dbfs)):
             if val is not None and not math.isfinite(float(val)):
                 raise ValueError(f"{name} must be a finite number.")
-        safe_f_end = math.floor(min(geometry.plane_wave_limit_hz, 0.42 * sample_rate_hz))
-        chosen_end = min(float(f_end_hz), safe_f_end) if f_end_hz is not None else min(8000.0, safe_f_end)
+        limit_f_end = math.floor(min(geometry.plane_wave_limit_hz, 0.42 * sample_rate_hz))
+        headroom_f_end = math.floor(min(0.99 * geometry.plane_wave_limit_hz, 0.42 * sample_rate_hz))
+        if f_end_hz is None:
+            chosen_end = min(8000.0, headroom_f_end)
+        elif float(f_end_hz) > limit_f_end:
+            chosen_end = headroom_f_end
+        else:
+            chosen_end = float(f_end_hz)
         chosen_start = float(f_start_hz) if f_start_hz is not None else min(1000.0, chosen_end / 2.0)
         if chosen_start >= chosen_end:
             chosen_start = max(20.0, min(chosen_end * 0.45, chosen_end - 100.0))

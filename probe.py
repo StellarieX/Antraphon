@@ -335,7 +335,15 @@ def cmd_scan(args: argparse.Namespace) -> int:
         opt_in_external_upload=args.enable_ai,
     )
     scan_session = replace(session, geometry=current_geometry)
-    save_scan_artifacts(runs_dir, result, scan_session, capture.raw_audio, report.to_dict(), plots)
+    save_scan_artifacts(
+        runs_dir,
+        result,
+        scan_session,
+        capture.raw_audio,
+        report.to_dict(),
+        plots,
+        baseline_temperature_c=session.geometry.temperature_c,
+    )
     if args.export_zip:
         export_scan_bundle_zip(scan_dir)
 

@@ -911,6 +911,8 @@ def fuse_bidirectional_scans(
     """
     length_cm = float(scan_a["length_cm"])
     length_b = float(scan_b["length_cm"])
+    if not (math.isfinite(length_cm) and math.isfinite(length_b) and length_cm > 0.0 and length_b > 0.0):
+        raise ValueError("Pipe lengths for fusion must be positive finite numbers.")
     if abs(length_cm - length_b) > 2.0:
         raise ValueError(
             f"Cannot fuse scans with mismatched pipe lengths ({length_cm:.1f} cm vs {length_b:.1f} cm)."
@@ -932,7 +934,11 @@ def fuse_bidirectional_scans(
     far_b = float(scan_b.get("far_end_start_cm", max(near_b + 1.0, length_cm - 6.8)))
     status_b = str(scan_b.get("dsp_status", "inconclusive"))
 
-    norm_a = np.interp(x_grid, dist_a, env_a / thr_a, left=0.0, right=0.0)
+    if len(dist_a) == 0 or len(dist_b) == 0 or len(dist_a) != len(env_a) or len(dist_b) != len(env_b):
+        raise ValueError("Cannot fuse scans with empty or mismatched reflectogram curves.")
+
+    order_a = np.argsort(dist_a)
+    norm_a = np.interp(x_grid, dist_a[order_a], (env_a / thr_a)[order_a], left=0.0, right=0.0)
     x_b_in_a = length_cm - dist_b
     order_b = np.argsort(x_b_in_a)
     norm_b_flipped = np.interp(x_grid, x_b_in_a[order_b], (env_b / thr_b)[order_b], left=0.0, right=0.0)
@@ -1011,18 +1017,20 @@ def fuse_bidirectional_scans(
         fused_locs = [chosen]
         verdict = "single_end_confirmed"
         if loc_a is not None:
-            extra = (
-                f" (corroborated by {int(round(shadow_b * 100))}% far-end shadowing from End B)"
-                if (shadow_b is not None and shadow_b >= 0.20)
-                else ""
-            )
+            if shadow_b is not None and shadow_b >= 0.20:
+                extra = f" (corroborated by {int(round(shadow_b * 100))}% far-end shadowing from End B)"
+            elif status_b == "inconclusive":
+                extra = " (End B was inconclusive; repeat End B scan to cross-verify)"
+            else:
+                extra = ""
             summary = f"Confirmed from End A at {chosen:.1f} cm{extra}."
         else:
-            extra = (
-                f" (corroborated by {int(round(shadow_a * 100))}% far-end shadowing from End A)"
-                if (shadow_a is not None and shadow_a >= 0.20)
-                else ""
-            )
+            if shadow_a is not None and shadow_a >= 0.20:
+                extra = f" (corroborated by {int(round(shadow_a * 100))}% far-end shadowing from End A)"
+            elif status_a == "inconclusive":
+                extra = " (End A was inconclusive; repeat End A scan to cross-verify)"
+            else:
+                extra = ""
             summary = f"Confirmed from End B at {chosen:.1f} cm (End-A coordinates){extra}."
     elif suspected_a or suspected_b:
         verdict = "far_end_advisory"

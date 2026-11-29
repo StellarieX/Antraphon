@@ -15,8 +15,9 @@ import urllib.request
 import zipfile
 
 import numpy as np
+from scipy.io import wavfile
 
-from antraphon.audio import play_and_record
+from antraphon.audio import load_wav, play_and_record, select_stable_input_channel
 from antraphon.calibration import (
     CalibrationSession,
     attach_cap_calibration,
@@ -33,6 +34,7 @@ from antraphon.dsp import (
     process_sweep_segments,
 )
 from antraphon.excitation import build_playback_schedule, generate_excitation, segment_continuous_recording
+from antraphon.plots import plot_differential_reflectogram, plot_signed_reflectogram
 from antraphon.report import generate_inspection_report_html
 from antraphon.simulation import (
     SyntheticEcho,
@@ -761,6 +763,175 @@ class ReviewGuardTests(unittest.TestCase):
             scan_id = payload["measurement"]["scan_id"]
             saved_meta = json.loads((runs_dir / "scans" / scan_id / "scan_metadata.json").read_text(encoding="utf-8"))
             self.assertEqual(saved_meta["calibration_manifest"]["geometry"]["temperature_c"], 26.0)
+            self.assertEqual(saved_meta["baseline_temperature_c"], 25.0)
+
+    def test_wide_pipe_remains_compatible_under_one_degree_cooling(self) -> None:
+        g_cal = PipeGeometry(200.0, 110.0, 0.0, 25.0, temperature_assumed=False)
+        g_scan = PipeGeometry(200.0, 110.0, 0.0, 24.0, temperature_assumed=False)
+        exc_cal = ExcitationConfig.for_geometry(g_cal, sample_rate_hz=48000, f_start_hz=1000.0, f_end_hz=4800.0, repetitions=3)
+        exc_scan_synced = ExcitationConfig.for_geometry(
+            g_scan, sample_rate_hz=48000, f_start_hz=1000.0, f_end_hz=exc_cal.f_end_hz, repetitions=3
+        )
+        det = DetectionConfig.for_geometry(g_cal)
+        sweep = generate_excitation(exc_cal)
+        sched = build_playback_schedule(sweep, repetitions=3, output_channels=1)
+        base_rec = synthesize_continuous_recording(
+            sweep=sweep,
+            schedule=sched,
+            scenario=SyntheticPipeScenario(geometry=g_cal, obstructions=[], noise_std=0.0004, seed=71),
+        )
+        with TemporaryDirectory() as directory:
+            sess, _ = build_open_calibration(
+                raw_audio=base_rec[:, None].astype(np.float32),
+                selected_mono=base_rec,
+                schedule=sched,
+                sweep=sweep,
+                audio_cfg=make_synthetic_audio_config(48000),
+                geometry=g_cal,
+                det_cfg=det,
+                runs_dir=Path(directory),
+                mode="live",
+                activate=False,
+            )
+        ok1, reasons1 = validate_calibration_compatibility(sess, geometry=g_scan)
+        self.assertTrue(ok1, f"Unexpected cooling rejection: {reasons1}")
+        ok2, reasons2 = validate_calibration_compatibility(sess, geometry=g_scan, excitation=exc_scan_synced)
+        self.assertTrue(ok2, f"Unexpected cooled band rejection: {reasons2}")
+
+    def test_report_html_handles_empty_chirp_band_without_crashing(self) -> None:
+        with TemporaryDirectory() as directory:
+            out_path = Path(directory) / "report.html"
+            generate_inspection_report_html(
+                packet={"scan_id": "scan_empty_band", "dsp_status": "inconclusive", "chirp_band_hz": []},
+                diagnostics=None,
+                plot_paths=None,
+                out_path=out_path,
+            )
+            content = out_path.read_text(encoding="utf-8")
+            self.assertIn("RETRY REQUIRED", content)
+
+    def test_replay_preserves_baseline_temperature_for_joint_compensation(self) -> None:
+        geom_base = PipeGeometry(length_cm=300.0, inner_diameter_mm=50.0, temperature_c=20.0, temperature_assumed=False)
+        geom_warm = PipeGeometry(length_cm=300.0, inner_diameter_mm=50.0, temperature_c=21.5, temperature_assumed=False)
+        exc = ExcitationConfig.for_geometry(geom_base, sample_rate_hz=48000, repetitions=5)
+        det = DetectionConfig.for_geometry(geom_base)
+        sweep = generate_excitation(exc)
+        sched = build_playback_schedule(sweep, repetitions=exc.repetitions, output_channels=1)
+        joints = [
+            SyntheticEcho(distance_cm=100.0, amplitude=0.14),
+            SyntheticEcho(distance_cm=200.0, amplitude=0.12),
+        ]
+        sim_base = synthesize_continuous_recording(
+            sweep=sweep,
+            schedule=sched,
+            scenario=SyntheticPipeScenario(geometry=geom_base, obstructions=joints, noise_std=0.0005, seed=81),
+        )
+        sim_warm = synthesize_continuous_recording(
+            sweep=sweep,
+            schedule=sched,
+            scenario=SyntheticPipeScenario(geometry=geom_warm, obstructions=joints, noise_std=0.0005, seed=82),
+        )
+        with TemporaryDirectory() as directory:
+            runs_dir = Path(directory)
+            cal_session, _ = build_open_calibration(
+                raw_audio=sim_base[:, None].astype(np.float32),
+                selected_mono=sim_base,
+                schedule=sched,
+                sweep=sweep,
+                audio_cfg=make_synthetic_audio_config(48000),
+                geometry=geom_base,
+                det_cfg=det,
+                runs_dir=runs_dir,
+                mode="synthetic",
+                activate=True,
+            )
+            assert cal_session.h_base is not None and cal_session.baseline_mad is not None
+            scan_agg, _ = process_sweep_segments(
+                segment_continuous_recording(sim_warm, sched),
+                sweep=sweep,
+                det_cfg=det,
+                ref_ir=cal_session.h_base,
+                window_post_s=cal_session.window_post_s,
+                window_pre_s=cal_session.window_pre_s,
+            )
+            res = analyze_scan(
+                scan_id="scan_temp_shift",
+                mode="synthetic",
+                scan_agg=scan_agg,
+                h_base=cal_session.h_base,
+                baseline_mad=cal_session.baseline_mad,
+                geometry=geom_warm,
+                excitation=exc,
+                det_cfg=det,
+                baseline_temperature_c=geom_base.temperature_c,
+            )
+            scan_dir = save_scan_artifacts(
+                runs_dir,
+                res,
+                replace(cal_session, geometry=geom_warm),
+                sim_warm[:, None].astype(np.float32),
+                baseline_temperature_c=geom_base.temperature_c,
+            )
+            replayed, _, _ = replay_saved_scan(scan_dir, runs_dir=runs_dir)
+        self.assertEqual(replayed.dsp_status, "no_detectable_anomaly")
+
+    def test_plots_audio_uint8_and_fusion_defensive_edge_cases(self) -> None:
+        self.assertEqual(select_stable_input_channel(np.zeros((0, 2), dtype=np.float32)), 0)
+        with TemporaryDirectory() as directory:
+            tmp_dir = Path(directory)
+            u8_path = tmp_dir / "u8.wav"
+            wavfile.write(str(u8_path), 48000, np.array([0, 128, 255], dtype=np.uint8))
+            loaded, fs = load_wav(u8_path)
+            self.assertEqual(fs, 48000)
+            self.assertAlmostEqual(float(loaded[1]), 0.0, delta=1e-6)
+            self.assertAlmostEqual(float(loaded[0]), -1.0, delta=1e-6)
+
+            # Empty plot display window must render placeholder cleanly instead of np.max crash
+            geom = PipeGeometry(length_cm=50.0, inner_diameter_mm=25.0)
+            empty_res = SimpleNamespace(
+                mode="synthetic",
+                scan_id="empty_plot",
+                calibration_valid=True,
+                distance_cm=np.array([], dtype=np.float64),
+                time_s=np.array([], dtype=np.float64),
+                h_base=np.array([], dtype=np.float64),
+                h_scan=np.array([], dtype=np.float64),
+                h_delta=np.array([], dtype=np.float64),
+                h_delta_envelope=np.array([], dtype=np.float64),
+                near_end_exclusion_cm=9.0,
+                candidate_peaks=[],
+                detection_threshold=0.01,
+                dsp_status="inconclusive",
+                estimated_location_cm=None,
+            )
+            p1 = plot_signed_reflectogram(empty_res, geom, tmp_dir / "signed.png")
+            p2 = plot_differential_reflectogram(empty_res, geom, tmp_dir / "diff.png")
+            self.assertTrue(p1.is_file() and p2.is_file())
+
+        with self.assertRaisesRegex(ValueError, "empty or mismatched"):
+            fuse_bidirectional_scans(
+                {"length_cm": 50.0, "distance_cm": [], "h_delta_envelope": [], "detection_threshold": 0.01},
+                {"length_cm": 50.0, "distance_cm": [1.0], "h_delta_envelope": [0.0], "detection_threshold": 0.01},
+            )
+
+        dist = np.linspace(0.0, 50.0, 100)
+        flat = np.full_like(dist, 0.001)
+        det_scan = {
+            "length_cm": 50.0,
+            "distance_cm": dist,
+            "h_delta_envelope": flat,
+            "detection_threshold": 0.006,
+            "near_end_exclusion_cm": 9.0,
+            "far_end_start_cm": 43.2,
+            "dsp_status": "anomaly_detected",
+            "estimated_location_cm": 22.0,
+            "far_end_shadowing_ratio": 0.0,
+        }
+        inc_scan = {**det_scan, "dsp_status": "inconclusive", "estimated_location_cm": None}
+        fused = fuse_bidirectional_scans(det_scan, inc_scan)
+        self.assertEqual(fused.fusion_verdict, "single_end_confirmed")
+        self.assertIn("End B was inconclusive", fused.summary)
+
 
 
 

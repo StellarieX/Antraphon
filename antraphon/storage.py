@@ -39,6 +39,7 @@ def save_scan_artifacts(
     ai_report: dict[str, Any] | None = None,
     plot_paths: dict[str, Path] | None = None,
     update_latest: bool = True,
+    baseline_temperature_c: float | None = None,
 ) -> Path:
     """Persist a completed scan with raw WAV, measurement packet, metadata, and optional report."""
     scan_dir = runs_dir / "scans" / result.scan_id
@@ -56,6 +57,11 @@ def save_scan_artifacts(
         "scan_id": result.scan_id,
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "original_mode": result.mode,
+        "baseline_temperature_c": (
+            float(baseline_temperature_c)
+            if baseline_temperature_c is not None
+            else float(session.geometry.temperature_c)
+        ),
         "calibration_manifest": session.to_manifest_dict(),
         "raw_wav": raw_wav_path.name,
         "summary": packet,
@@ -277,6 +283,7 @@ def replay_saved_scan(
 
     orig_scan_id = str(raw_meta.get("scan_id", scan_dir.name))
     base_scan_id = re.sub(r"^(?:replay_)+", "", orig_scan_id) or scan_dir.name
+    base_temp_raw = raw_meta.get("baseline_temperature_c")
     result = analyze_scan(
         scan_id=f"replay_{base_scan_id}",
         mode="replay",
@@ -295,6 +302,7 @@ def replay_saved_scan(
         raw_clipping_fraction=clip_frac,
         raw_is_silent=is_silent,
         extra_warnings=[f"Replayed from recorded WAV ({wav_path.name}) using its own saved metadata."],
+        baseline_temperature_c=(float(base_temp_raw) if base_temp_raw is not None else None),
     )
     return result, session, raw_audio
 

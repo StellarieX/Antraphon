@@ -1140,11 +1140,26 @@ def main() -> None:
         cal_ready = False
         compat_reasons: list[str] = []
         if active_cal is not None and not is_iphone_mirror:
+            compat_exc_cfg = exc_cfg
+            if (
+                abs(geometry.inner_diameter_mm - active_cal.geometry.inner_diameter_mm) <= 1e-3
+                and f_end > geometry.plane_wave_limit_hz
+                and active_cal.excitation.f_end_hz <= geometry.plane_wave_limit_hz
+            ):
+                compat_exc_cfg = ExcitationConfig.for_geometry(
+                    geometry=geometry,
+                    sample_rate_hz=audio_cfg.sample_rate_hz,
+                    method=method,  # type: ignore[arg-type]
+                    f_start_hz=f_start,
+                    f_end_hz=active_cal.excitation.f_end_hz,
+                    repetitions=repetitions,
+                    amplitude_dbfs=amp_dbfs,
+                )
             cal_ready, compat_reasons = validate_calibration_compatibility(
                 active_cal,
                 audio_cfg=audio_cfg,
                 geometry=geometry,
-                excitation=exc_cfg,
+                excitation=compat_exc_cfg,
                 live_devices=devices,
             )
 
@@ -1337,7 +1352,14 @@ def main() -> None:
                 scan_session = replace(active_cal, geometry=geometry)
                 scan_dir = RUNS_DIR / "scans" / scan_id
                 plots = generate_all_scan_plots(result, geometry, scan_session.excitation, scan_dir)
-                save_scan_artifacts(RUNS_DIR, result, scan_session, capture.raw_audio, plot_paths=plots)
+                save_scan_artifacts(
+                    RUNS_DIR,
+                    result,
+                    scan_session,
+                    capture.raw_audio,
+                    plot_paths=plots,
+                    baseline_temperature_c=active_cal.geometry.temperature_c,
+                )
                 st.session_state["last_result"] = result
                 st.session_state["last_session"] = scan_session
                 st.session_state["last_plots"] = plots

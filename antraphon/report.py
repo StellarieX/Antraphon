@@ -111,7 +111,7 @@ def generate_inspection_report_html(
     spread_str = f"&plusmn;{spread_cm / 2.0:.1f} cm" if isinstance(spread_cm, (int, float)) else "—"
     band_str = (
         f"{band[0] / 1000:.1f}&ndash;{band[1] / 1000:.1f} kHz"
-        if band[0] is not None and band[1] is not None
+        if (isinstance(band, (list, tuple)) and len(band) >= 2 and band[0] is not None and band[1] is not None)
         else "—"
     )
 
