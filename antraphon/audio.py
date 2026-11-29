@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import platform
 import threading
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -374,6 +375,13 @@ def _compute_capture_stats(
     )
 
 
+_CAPTURE_LOCK = threading.Lock()
+
+
+class _CaptureBusyError(RuntimeError):
+    pass
+
+
 def play_and_record(
     playback_2d: np.ndarray,
     audio_cfg: AudioDeviceConfig,
@@ -383,80 +391,98 @@ def play_and_record(
 ) -> CaptureResult:
     """Execute simultaneous full-duplex playback and recording via sounddevice.
 
-    Builds an ``(N, output_channels)`` playback buffer and calls ``sd.playrec`` with
-    ``device=(input_id, output_id)``, ``channels=input_channels``. When the backend
-    exposes ``wait`` and ``stop``, enforces a bounded timeout so stalled audio drivers
-    cannot freeze the caller indefinitely. On duplex-open failure, optionally retries
-    shared mode / alternate negotiated config.
+    Bound the wait for stream completion after the device opens. A timed-out
+    capture is discarded and requires a fresh retry. A duplex-open failure can
+    retry once in shared mode with a compatible configuration.
     """
     sd = _get_sounddevice(sd_module)
     pb = np.asarray(playback_2d, dtype=np.float32)
     if pb.ndim == 1:
         pb = pb[:, None]
+    if pb.ndim != 2 or not len(pb):
+        raise ValueError("Playback must contain at least one frame.")
     if pb.shape[1] != audio_cfg.output_channels:
         raise ValueError(
             f"playback_2d has {pb.shape[1]} channels, expected audio_cfg.output_channels={audio_cfg.output_channels}."
         )
-    expected_duration_s = pb.shape[0] / max(float(audio_cfg.sample_rate_hz), 1.0)
-    effective_timeout_s = float(timeout_s) if timeout_s is not None else max(12.0, expected_duration_s + 10.0)
+    expected_duration_s = len(pb) / audio_cfg.sample_rate_hz
+    effective_timeout_s = max(12.0, expected_duration_s + 10.0) if timeout_s is None else float(timeout_s)
+    if not math.isfinite(effective_timeout_s) or effective_timeout_s <= 0:
+        raise ValueError("Audio capture timeout must be a positive finite number.")
 
     def _attempt(cfg: AudioDeviceConfig, play_buf: np.ndarray) -> CaptureResult:
         is_wasapi = "wasapi" in cfg.host_api_name.lower()
         exclusive = cfg.audio_mode == "wasapi_exclusive"
         extra = _make_wasapi_extra(sd, exclusive=exclusive, is_wasapi=is_wasapi)
+        get_stream = getattr(sd, "get_stream", None)
+        use_stream_polling = callable(get_stream)
         use_timed_wait = callable(getattr(sd, "wait", None)) and callable(getattr(sd, "stop", None))
         kwargs: dict[str, Any] = {
             "samplerate": cfg.sample_rate_hz,
             "channels": cfg.input_channels,
             "device": (cfg.input_id, cfg.output_id),
             "dtype": cfg.dtype,
-            "blocking": not use_timed_wait,
+            "blocking": not (use_stream_polling or use_timed_wait),
         }
         if extra is not None:
             kwargs["extra_settings"] = extra
 
-        recorded = sd.playrec(play_buf, **kwargs)
-        if use_timed_wait:
-            wait_err: list[BaseException] = []
-
-            def _wait_stream() -> None:
+        if not _CAPTURE_LOCK.acquire(blocking=False):
+            raise _CaptureBusyError("Another native audio capture is in progress.")
+        try:
+            recorded = sd.playrec(play_buf, **kwargs)
+            timeout_message = (
+                f"Full-duplex audio capture timed out after {effective_timeout_s:.1f} s. "
+                "Check the audio device and retry."
+            )
+            if use_stream_polling:
+                stream = get_stream()
                 try:
-                    sd.wait()
-                except BaseException as exc:  # pragma: no cover - defensive
-                    wait_err.append(exc)
+                    deadline = time.monotonic() + effective_timeout_s
+                    while stream.active:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            try:
+                                stream.abort()
+                            finally:
+                                raise TimeoutError(timeout_message)
+                        time.sleep(min(0.02, remaining))
+                finally:
+                    stream.close()
+            elif use_timed_wait:
+                # Compatibility for injected backends without a stream handle.
+                wait_errors: list[Exception] = []
 
-            waiter = threading.Thread(target=_wait_stream, daemon=True)
-            waiter.start()
-            waiter.join(timeout=effective_timeout_s)
-            if waiter.is_alive():
-                try:
-                    sd.stop()
-                except Exception:
-                    pass
-                raise TimeoutError(
-                    f"Full-duplex audio capture timed out after {effective_timeout_s:.1f} s; "
-                    "check audio device driver and retry."
-                )
-            if wait_err:
-                raise wait_err[0]
-        status_flags: list[str] = []
-        get_status = getattr(sd, "get_status", None)
-        if callable(get_status):
-            st = get_status()
-            if st:
-                for flag_name in (
-                    "input_underflow",
-                    "input_overflow",
-                    "output_underflow",
-                    "output_overflow",
-                    "priming_output",
-                ):
-                    if getattr(st, flag_name, False):
-                        status_flags.append(flag_name)
-        return _compute_capture_stats(recorded, cfg, status_flags)
+                def wait_for_backend() -> None:
+                    try:
+                        sd.wait()
+                    except Exception as error:
+                        wait_errors.append(error)
+
+                waiter = threading.Thread(target=wait_for_backend, daemon=True)
+                waiter.start()
+                waiter.join(timeout=effective_timeout_s)
+                if waiter.is_alive():
+                    try:
+                        sd.stop()
+                    finally:
+                        raise TimeoutError(timeout_message)
+                if wait_errors:
+                    raise wait_errors[0]
+
+            get_status = getattr(sd, "get_status", None)
+            status = get_status() if callable(get_status) else None
+            flags = (
+                "input_underflow", "input_overflow", "output_underflow", "output_overflow", "priming_output",
+            )
+            return _compute_capture_stats(recorded, cfg, [flag for flag in flags if getattr(status, flag, False)])
+        finally:
+            _CAPTURE_LOCK.release()
 
     try:
         return _attempt(audio_cfg, pb)
+    except (TimeoutError, _CaptureBusyError):
+        raise
     except Exception as first_exc:
         if not retry_fallback_on_duplex_error:
             raise RuntimeError(f"Full-duplex stream open/capture failed: {first_exc}") from first_exc
@@ -488,6 +514,8 @@ def play_and_record(
             result = _attempt(fallback_cfg, play_buf)
             result.status_flags.append(f"duplex_fallback_from_{audio_cfg.audio_mode}")
             return result
+        except (TimeoutError, _CaptureBusyError):
+            raise
         except Exception as second_exc:
             raise RuntimeError(
                 f"Full-duplex audio capture failed ({first_exc}); fallback retry also failed ({second_exc})."

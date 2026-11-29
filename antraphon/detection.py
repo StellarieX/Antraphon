@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Literal
 
 import numpy as np
@@ -358,8 +358,25 @@ def analyze_scan(
     stream_flags: list[str] | None = None,
     extra_warnings: list[str] | None = None,
     baseline_temperature_c: float | None = None,
+    *,
+    scan_temperature_c: float | None = None,
 ) -> ScanAnalysisResult:
-    """Run full differential reflectometry, quality gates, peak detection, and STFT mapping."""
+    """Run full differential reflectometry on the current scan's temperature grid."""
+    if scan_temperature_c is not None:
+        if not -20.0 <= scan_temperature_c <= 70.0:
+            raise ValueError("Scan temperature is outside the supported air temperature range.")
+        if baseline_temperature_c is None:
+            baseline_temperature_c = geometry.temperature_c
+        geometry = replace(geometry, temperature_c=scan_temperature_c, temperature_assumed=False)
+    scan_temperature_c = geometry.temperature_c
+    if baseline_temperature_c is not None and not -20.0 <= baseline_temperature_c <= 70.0:
+        raise ValueError("Baseline temperature is outside the supported air temperature range.")
+    if (
+        mode == "live"
+        and baseline_temperature_c is not None
+        and abs(scan_temperature_c - baseline_temperature_c) >= 2.0
+    ):
+        raise ValueError("Pipe temperature changed by at least 2 °C. Recalibrate the empty pipe.")
     c = geometry.sound_speed_m_s
     fs = excitation.sample_rate_hz
     time_s = scan_agg.time_s
@@ -371,16 +388,13 @@ def analyze_scan(
         "cap_anchored" if use_cap_origin else "direct_approximate"
     )
     t_anchor_cap = t_cap_s if use_cap_origin else None
-    distance_cm = time_to_range_m(time_s, geometry, t_cap_s=t_anchor_cap, t_direct_s=0.0) * 100.0
-
-    if baseline_temperature_c is not None and abs(geometry.temperature_c - baseline_temperature_c) > 0.05:
+    if baseline_temperature_c is not None:
         h_base, baseline_mad = resample_baseline_for_temperature(
-            h_base=h_base,
-            baseline_mad=baseline_mad,
-            time_s=time_s,
-            baseline_temperature_c=baseline_temperature_c,
-            scan_temperature_c=geometry.temperature_c,
+            h_base, baseline_mad, time_s, baseline_temperature_c, scan_temperature_c
         )
+        if t_anchor_cap is not None:
+            t_anchor_cap *= speed_of_sound_m_s(baseline_temperature_c) / c
+    distance_cm = time_to_range_m(time_s, geometry, t_cap_s=t_anchor_cap, t_direct_s=0.0) * 100.0
 
     h_scan = scan_agg.h_median
     h_delta = compute_differential(h_scan, h_base)
@@ -401,6 +415,11 @@ def analyze_scan(
     )
 
     warnings: list[str] = list(extra_warnings or [])
+    if baseline_temperature_c is not None and abs(scan_temperature_c - baseline_temperature_c) > 0.05:
+        warnings.append(
+            f"Time-of-flight correction used {scan_temperature_c:.1f} °C for the scan and "
+            f"{baseline_temperature_c:.1f} °C for the reference."
+        )
     if geometry.temperature_assumed:
         warnings.append(
             f"Room temperature assumed to be {geometry.temperature_c:.1f} C (c={c:.1f} m/s)."
@@ -469,6 +488,8 @@ def analyze_scan(
     )
 
     quality_metrics: dict[str, Any] = {
+        "scan_temperature_c": scan_temperature_c,
+        "baseline_temperature_c": baseline_temperature_c,
         "kept_sweeps": len(scan_agg.kept_indices),
         "total_sweeps": len(scan_agg.aligned_sweeps),
         "rejected_sweeps": len(scan_agg.rejected_indices),

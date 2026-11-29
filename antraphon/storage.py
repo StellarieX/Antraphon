@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 import uuid
 import zipfile
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -141,22 +143,23 @@ _VERIFICATION_LOG_LOCK = threading.Lock()
 
 
 def _read_verification_log_safe(log_path: Path, backup_on_corrupt: bool = False) -> list[dict[str, Any]]:
-    if not log_path.is_file():
+    try:
+        contents = log_path.read_bytes()
+    except FileNotFoundError:
         return []
     try:
-        raw = json.loads(log_path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or not isinstance(raw.get("trials", []), list):
-            raise ValueError("Invalid verification_log.json schema.")
-        return list(raw.get("trials", []))
-    except Exception:
-        if backup_on_corrupt and log_path.is_file():
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            backup = log_path.with_name(f"verification_log.corrupt.{stamp}.json")
-            try:
-                log_path.replace(backup)
-            except OSError:
-                pass
-        return []
+        raw = json.loads(contents)
+    except ValueError:
+        raw = None
+    trials = raw.get("trials") if isinstance(raw, dict) else None
+    if isinstance(trials, list) and all(isinstance(trial, dict) for trial in trials):
+        return trials
+    if backup_on_corrupt:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup = log_path.with_name(f"verification_log.corrupt.{stamp}.{uuid.uuid4().hex}.json")
+        with backup.open("xb") as backup_file:
+            backup_file.write(contents)
+    return []
 
 
 def load_verification_log(runs_dir: Path) -> list[dict[str, Any]]:
@@ -173,29 +176,71 @@ def append_verification_trial(
     actual_cm: float | None,
     occlusion_severity: str | None = None,
     note: str = "",
+    *,
+    mode: str | None = None,
+    experiment_session: str | None = None,
+    calibration_id: str | None = None,
+    fixture_remounted: bool = False,
 ) -> dict[str, Any]:
     """Append a blind verification trial with computed absolute error."""
+    if mode is not None and mode != "live":
+        raise ValueError("Physical verification requires an original live scan.")
+    if mode == "live" and (not experiment_session or not experiment_session.strip()):
+        raise ValueError("Enter an experiment session name before recording a trial.")
+    if any(value is not None and (not math.isfinite(value) or value < 0) for value in (predicted_cm, actual_cm)):
+        raise ValueError("Verification distances must be finite and non-negative.")
+    error_cm = (
+        round(abs(predicted_cm - actual_cm), 2)
+        if dsp_status == "anomaly_detected" and predicted_cm is not None and actual_cm is not None
+        else None
+    )
+    entry = {
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "scan_id": scan_id,
+        "dsp_status": dsp_status,
+        "predicted_cm": round(predicted_cm, 2) if predicted_cm is not None else None,
+        "actual_cm": round(actual_cm, 2) if actual_cm is not None else None,
+        "abs_error_cm": error_cm,
+        "occlusion_severity": occlusion_severity or "",
+        "note": note.strip(),
+        "mode": mode,
+        "experiment_session": experiment_session.strip() if experiment_session else None,
+        "calibration_id": calibration_id,
+        "fixture_remounted": fixture_remounted,
+    }
     with _VERIFICATION_LOG_LOCK:
         log_path = runs_dir / "verification_log.json"
         trials = _read_verification_log_safe(log_path, backup_on_corrupt=True)
-        error_cm = (
-            round(abs(predicted_cm - actual_cm), 2)
-            if (predicted_cm is not None and actual_cm is not None)
-            else None
-        )
-        entry = {
-            "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-            "scan_id": scan_id,
-            "dsp_status": dsp_status,
-            "predicted_cm": round(predicted_cm, 2) if predicted_cm is not None else None,
-            "actual_cm": round(actual_cm, 2) if actual_cm is not None else None,
-            "abs_error_cm": error_cm,
-            "occlusion_severity": occlusion_severity or "",
-            "note": note.strip(),
-        }
+        if any(trial.get("scan_id") == scan_id for trial in trials):
+            raise ValueError("This scan already has a verification entry.")
         trials.append(entry)
         atomic_write_json(log_path, {"trials": trials})
-        return entry
+    return entry
+
+
+def summarize_verification_trials(trials: list[dict[str, Any]]) -> dict[str, Any]:
+    """Count each known live trial once and keep ambiguous outcomes visible."""
+    live = {trial["scan_id"]: trial for trial in trials if trial.get("mode") == "live" and trial.get("scan_id")}
+    empty = [trial for trial in live.values() if trial.get("actual_cm") is None]
+    blocked = [trial for trial in live.values() if trial.get("actual_cm") is not None]
+    errors = [
+        abs(trial["predicted_cm"] - trial["actual_cm"])
+        for trial in blocked
+        if trial.get("dsp_status") == "anomaly_detected" and trial.get("predicted_cm") is not None
+    ]
+    return {
+        "live_trials": len(live),
+        "sessions": len({trial["experiment_session"] for trial in live.values() if trial.get("experiment_session")}),
+        "empty_trials": len(empty),
+        "blocked_trials": len(blocked),
+        "false_positives": sum(trial.get("dsp_status") == "anomaly_detected" for trial in empty),
+        "missed_blockages": sum(trial.get("dsp_status") == "no_detectable_anomaly" for trial in blocked),
+        "inconclusive": sum(trial.get("dsp_status") == "inconclusive" for trial in live.values()),
+        "suspected": sum(trial.get("dsp_status") == "anomaly_suspected" for trial in live.values()),
+        "localized_trials": len(errors),
+        "mean_absolute_error_cm": float(np.mean(errors)) if errors else None,
+        "max_absolute_error_cm": float(np.max(errors)) if errors else None,
+    }
 
 
 def replay_saved_scan(
@@ -215,6 +260,14 @@ def replay_saved_scan(
 
     raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
     session = CalibrationSession.from_manifest_dict(raw_meta["calibration_manifest"])
+    temperatures = raw_meta.get("summary", {}).get("quality_metrics", {})
+    baseline_temperature_c = temperatures.get("baseline_temperature_c")
+    if "baseline_temperature_c" not in temperatures and temperatures.get("scan_temperature_c") is not None:
+        # The fork's older metadata stored the reference geometry and a separate scan temperature.
+        baseline_temperature_c = session.geometry.temperature_c
+        session.geometry = replace(
+            session.geometry, temperature_c=temperatures["scan_temperature_c"], temperature_assumed=False
+        )
     det_cfg = det_cfg or DetectionConfig.for_geometry(
         session.geometry,
         webaudio=(session.audio.host_api_name == "WebAudio-Safari"),
@@ -295,6 +348,7 @@ def replay_saved_scan(
         raw_clipping_fraction=clip_frac,
         raw_is_silent=is_silent,
         extra_warnings=[f"Replayed from recorded WAV ({wav_path.name}) using its own saved metadata."],
+        baseline_temperature_c=baseline_temperature_c,
     )
     return result, session, raw_audio
 
@@ -312,7 +366,7 @@ Strict Physics & Honesty Rules:
 4. Do not invent confidence percentages or exact blockage dimensions beyond the measured data.
 
 Provide a concise, high-signal report with:
-1. Executive Verdict (`dsp_status`, location ± spread if detected, occlusion indicator, sweeps accepted)
+1. Executive Verdict (`dsp_status`, location if detected, within-capture sweep range, occlusion indicator, sweeps accepted)
 2. Plot & Metric Cross-Check (Signed Reflectogram, Differential Envelope vs Threshold, STFT passband)
 3. Signal Quality & Confounders (direct cancellation dB, SNR, gain alpha/drift, dead zone, cap anchor status)
 4. Ranked Physical Hypotheses (clearly labeled as unconfirmed hypotheses)
@@ -325,7 +379,7 @@ def export_scan_bundle_zip(scan_dir: Path, output_zip: Path | None = None) -> Pa
     if not scan_dir.is_dir():
         raise FileNotFoundError(f"Scan directory does not exist: {scan_dir}")
     prompt_path = scan_dir / "FRONTIER_AI_PROMPT.txt"
-    prompt_path.write_text(FRONTIER_AI_PROMPT, encoding="utf-8")
+    prompt_path.write_text(FRONTIER_AI_PROMPT, encoding="utf-8", newline="\n")
     zip_path = output_zip or (scan_dir / f"{scan_dir.name}_bundle.zip")
     with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for file_path in sorted(scan_dir.rglob("*")):

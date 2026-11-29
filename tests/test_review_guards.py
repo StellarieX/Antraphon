@@ -243,7 +243,7 @@ class ReviewGuardTests(unittest.TestCase):
         sd = StalledSD()
         audio_cfg = make_synthetic_audio_config()
         pb = np.zeros((4800, 1), dtype=np.float32)
-        with self.assertRaisesRegex(RuntimeError, "timed out"):
+        with self.assertRaisesRegex(TimeoutError, "timed out"):
             play_and_record(pb, audio_cfg, sd_module=sd, retry_fallback_on_duplex_error=False, timeout_s=0.1)
         self.assertTrue(sd.stopped)
 
@@ -676,7 +676,7 @@ class ReviewGuardTests(unittest.TestCase):
             self.assertEqual(rc_rep, 0)
             self.assertFalse(spy_save.call_args.kwargs.get("update_latest", True))
 
-    def test_phone_bridge_scan_persists_scan_temperature_in_metadata(self) -> None:
+    def test_phone_bridge_replay_uses_saved_scan_and_calibration_temperatures(self) -> None:
         geom_cal = PipeGeometry(
             length_cm=50.0,
             inner_diameter_mm=25.0,
@@ -759,8 +759,21 @@ class ReviewGuardTests(unittest.TestCase):
                 thread.join(timeout=2.0)
 
             scan_id = payload["measurement"]["scan_id"]
-            saved_meta = json.loads((runs_dir / "scans" / scan_id / "scan_metadata.json").read_text(encoding="utf-8"))
+            scan_dir = runs_dir / "scans" / scan_id
+            meta_path = scan_dir / "scan_metadata.json"
+            saved_meta = json.loads(meta_path.read_text(encoding="utf-8"))
             self.assertEqual(saved_meta["calibration_manifest"]["geometry"]["temperature_c"], 26.0)
+            self.assertEqual(saved_meta["summary"]["quality_metrics"]["baseline_temperature_c"], 25.0)
+            replayed, session, _ = replay_saved_scan(scan_dir, runs_dir)
+            self.assertEqual(session.geometry.temperature_c, 26.0)
+            with np.load(scan_dir / "curves.npz") as live_curves:
+                np.testing.assert_allclose(replayed.distance_cm, live_curves["distance_cm"])
+                np.testing.assert_allclose(replayed.h_delta, live_curves["h_delta"], atol=1e-12)
 
-
-
+            # Older fork scans stored the calibration geometry in the manifest.
+            saved_meta["calibration_manifest"]["geometry"]["temperature_c"] = 25.0
+            del saved_meta["summary"]["quality_metrics"]["baseline_temperature_c"]
+            meta_path.write_text(json.dumps(saved_meta), encoding="utf-8")
+            legacy_replay, legacy_session, _ = replay_saved_scan(scan_dir, runs_dir)
+            self.assertEqual(legacy_session.geometry.temperature_c, 26.0)
+            np.testing.assert_allclose(legacy_replay.h_delta, replayed.h_delta, atol=1e-12)
