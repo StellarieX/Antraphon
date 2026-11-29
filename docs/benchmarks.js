@@ -17,7 +17,7 @@
     { id: "155110Z_6c0c12", batch: "B0", group: "interior", condition: "Ballpoint pen in the middle", cancellation: 30.67, snr: 42.62, location: 20.21, spread: 1.44, sweeps: "5/5",
       note: "Moderate partial obstruction." },
     { id: "155727Z_7731eb", batch: "B0", group: "interior", condition: "Thin fabric lanyard strap", cancellation: 41.27, snr: 42.36, location: 29.23, spread: .36, sweeps: "5/5",
-      note: "Minor discontinuity. This run had the highest direct-path cancellation." },
+      note: "Low acoustic response. This run had the highest direct-path cancellation." },
     { id: "202205Z_c4afe1", batch: "B2", group: "near", condition: "Plastic plug near ~3 cm", cancellation: 15.57, snr: 47.05, drop: 95.5, sweeps: "5/5",
       note: "Check near end. The plug strongly attenuated the far-end reflection." },
     { id: "202052Z_eee10f", batch: "B2", group: "near", condition: "Dense block near ~5 cm", cancellation: 14.04, snr: 42.33, drop: 0, sweeps: "5/5",

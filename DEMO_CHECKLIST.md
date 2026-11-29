@@ -25,10 +25,10 @@
 Insert obstructions from the **far end** using a ruler/rod so the phone-to-pipe coupling gap stays undisturbed:
 
 - [ ] **Empty-pipe specificity (3–5 scans):** confirm `CLEAR` (`0%` false-positive rate).
-- [ ] **Severity ladder inside resolvable window (`12–38 cm` on a `50 cm` pipe):**
-  - [ ] **Low:** thin cloth strap / narrow insert at `~25–30 cm` → verify `Low (Minor Discontinuity)`.
-  - [ ] **Moderate:** rigid ballpoint pen at `~20 cm` and `~35 cm` → verify `Moderate (Partial)` and overlay both in **Multi-Scan Comparison**.
-  - [ ] **High:** crumpled tissue/paper plug filling `~70%` of bore at `~25 cm` → verify `High (Substantial Blockage)` and strong far-end shadowing.
+- [ ] **Acoustic response checks inside resolvable window (`12–38 cm` on a `50 cm` pipe):**
+  - [ ] Place a thin cloth strap or narrow insert at `~25–30 cm` and record the response label.
+  - [ ] Test a rigid ballpoint pen at `~20 cm` and `~35 cm`. Record the response labels and overlay both in **Multi-Scan Comparison**.
+  - [ ] Test a paper plug at `~25 cm`. Record the response label and far-end echo reduction alongside the plug's independently measured size.
 - [ ] **Near-exit & Dual-End Acoustic Fusion test:**
   - [ ] Place pen near `~40 cm` from End A and scan → verify **`CHECK FAR END`** (`Far-End Attenuation`).
   - [ ] Scan from the opposite open end (**End B**) and open the **Dual-End Fusion** tab → verify End B directly pinpoints the obstruction and fuses both profiles in End-A coordinates.
@@ -38,6 +38,6 @@ Insert obstructions from the **far end** using a ruler/rod so the phone-to-pipe 
 
 1. **Context:** Contrast invasive `$5k–$50k` CCTV crawlers / borescopes with ANTRAPHON’s non-invasive, 2-second commodity-audio reflectometry.
 2. **Calibration:** Show the empty-pipe baseline (`40+ dB` direct cancellation capability) and masked near-end/far-end margins on the **Acoustic X-Ray**.
-3. **Blind Localization:** Have an observer place an obstruction at an undisclosed position (`15–35 cm`), tap **2. Scan Pipe** on the iPhone, and watch the live distance, spread, and severity appear on the laptop console.
+3. **Blind Localization:** Have an observer place an obstruction at an undisclosed position (`15–35 cm`), tap **2. Scan Pipe** on the iPhone, and watch the live distance, spread, and acoustic response appear on the laptop console.
 4. **Dual-End Fusion & Tracking:** Show **Multi-Scan Comparison** (obstruction moved between positions) or **Dual-End Fusion** (cross-verified from opposite ends).
 5. **Auditability & Out-of-Pipeline AI:** Export the printable **HTML Field Inspection Report** and **AI-Ready ZIP Bundle** (`ai_packet.json`, `diagnostic_sheet.png`, `FRONTIER_AI_PROMPT.txt`).

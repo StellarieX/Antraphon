@@ -622,7 +622,7 @@ def _render_results() -> None:
         unsafe_allow_html=True,
     )
 
-    occ_str = result.occlusion_severity or ("Clear" if result.dsp_status == "no_detectable_anomaly" else "—")
+    occ_str = result.acoustic_response or "—"
     spread_str = (
         f"±{result.repeatability_spread_cm / 2.0:.1f} cm"
         if result.repeatability_spread_cm is not None
@@ -642,7 +642,7 @@ def _render_results() -> None:
         f"""
         <div class="ap-metrics-grid">
             <div class="ap-metric">
-                <div class="ap-metric-label">Occlusion Indicator</div>
+                <div class="ap-metric-label">Acoustic Evidence</div>
                 <div class="ap-metric-val" style="font-size:0.92rem;">{safe_occ}</div>
             </div>
             <div class="ap-metric">
@@ -674,7 +674,7 @@ def _render_results() -> None:
                 dsp_status=result.dsp_status,
                 estimated_location_cm=result.estimated_location_cm,
                 repeatability_spread_cm=result.repeatability_spread_cm,
-                occlusion_severity=result.occlusion_severity,
+                occlusion_severity=result.acoustic_response,
                 detection_threshold=result.detection_threshold,
                 far_end_start_cm=result.far_end_start_cm,
             )
@@ -1348,6 +1348,7 @@ def main() -> None:
                     stream_flags=capture.status_flags,
                     extra_warnings=neg_warnings + band_advisory(active_cal.excitation, geometry),
                     baseline_temperature_c=active_cal.geometry.temperature_c,
+                    empty_pipe_drift_floor=active_cal.empty_pipe_drift_floor,
                 )
                 scan_session = replace(active_cal, geometry=geometry)
                 scan_dir = RUNS_DIR / "scans" / scan_id

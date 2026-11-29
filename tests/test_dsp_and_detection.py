@@ -627,10 +627,12 @@ def test_occlusion_severity_full_vs_partial_blockage_and_clear() -> None:
     )
     assert res_full.dsp_status == "anomaly_detected"
     assert res_full.occlusion_severity == "High (Substantial Blockage)"
+    assert res_full.to_summary_dict(geom, exc)["acoustic_response"] == "High acoustic response"
     assert res_full.far_end_shadowing_ratio is not None and res_full.far_end_shadowing_ratio > 0.65
 
     assert res_part.dsp_status == "anomaly_detected"
     assert res_part.occlusion_severity in ("Low (Minor Discontinuity)", "Moderate (Partial)")
+    assert res_part.acoustic_response in ("Low acoustic response", "Moderate acoustic response")
     assert res_part.far_end_shadowing_ratio is not None and res_part.far_end_shadowing_ratio < 0.35
 
 

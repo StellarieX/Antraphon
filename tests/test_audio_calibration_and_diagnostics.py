@@ -422,6 +422,9 @@ def test_field_inspection_report_interactive_plots_and_verification_log(tmp_path
     assert "Obstruction / Discontinuity Detected" in html_text
     assert "prototype" not in html_text.lower()
     assert "hackathon" not in html_text.lower()
+    assert "Acoustic Evidence" in html_text
+    assert res.acoustic_response is not None and res.acoustic_response in html_text
+    assert res.occlusion_severity not in html_text
 
     # Verify curves persistence & Plotly builders
     curves = load_scan_curves(scan_dir)

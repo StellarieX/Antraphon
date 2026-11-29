@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -21,9 +22,12 @@ from antraphon.config import (
     ExcitationConfig,
     PipeGeometry,
 )
+from antraphon.detection import resample_baseline_for_temperature, time_to_range_m
 from antraphon.dsp import (
     AggregatedResponse,
+    align_and_scale_sweep,
     compute_differential,
+    compute_direct_window_slice,
     compute_envelope,
     process_sweep_segments,
 )
@@ -104,6 +108,7 @@ class CalibrationSession:
     baseline_mad: np.ndarray | None = field(default=None, repr=False)
     time_s: np.ndarray | None = field(default=None, repr=False)
     cap_delta_template: np.ndarray | None = field(default=None, repr=False)
+    empty_pipe_drift_floor: float | None = None
 
     def to_manifest_dict(self) -> dict[str, Any]:
         return {
@@ -123,6 +128,7 @@ class CalibrationSession:
             "quality_metrics": self.quality_metrics,
             "warnings": self.warnings,
             "cap": self.cap.to_dict() if self.cap is not None else None,
+            "empty_pipe_drift_floor": self.empty_pipe_drift_floor,
         }
 
     @classmethod
@@ -150,6 +156,7 @@ class CalibrationSession:
             quality_metrics=dict(data.get("quality_metrics", {})),
             warnings=list(data.get("warnings", [])),
             cap=CapCalibrationData.from_dict(cap_raw) if cap_raw else None,
+            empty_pipe_drift_floor=data.get("empty_pipe_drift_floor"),
         )
 
 
@@ -478,6 +485,13 @@ def load_active_calibration(runs_dir: Path) -> CalibrationSession:
         raise ValueError(
             f"Active calibration {session.calibration_id} is marked invalid: {session.warnings}"
         )
+    drift_path = runs_dir / Path(session.open_npz_relpath).parent / "empty-pipe-drift.json"
+    try:
+        drift = json.loads(drift_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        pass
+    else:
+        session.empty_pipe_drift_floor = float(drift["empty_pipe_drift_floor"])
     return load_calibration_arrays(session, runs_dir)
 
 
@@ -592,6 +606,71 @@ def validate_calibration_compatibility(
         reasons.append("Attached cap calibration references a different open-pipe calibration ID.")
 
     return len(reasons) == 0, reasons
+
+
+def recheck_empty_pipe(runs_dir: Path, reference_id: str) -> dict[str, Any]:
+    """Measure fixture drift between the active calibration and an earlier empty capture."""
+    if not re.fullmatch(r"cal_[0-9]{8}T[0-9]{6}Z_[0-9a-f]{8}", reference_id):
+        raise ValueError("Enter the calibration ID from the first empty-pipe capture.")
+    current = load_active_calibration(runs_dir)
+    if current.calibration_id == reference_id:
+        raise ValueError("Use two separate empty-pipe captures.")
+    archive = runs_dir / "calibrations" / reference_id / "metadata.json"
+    reference = CalibrationSession.from_manifest_dict(json.loads(archive.read_text(encoding="utf-8")))
+    if current.mode != "live" or reference.mode != "live" or not reference.valid:
+        raise ValueError("Both empty-pipe captures must be valid live calibrations.")
+    ok, reasons = validate_calibration_compatibility(
+        current, audio_cfg=reference.audio, geometry=reference.geometry,
+        excitation=reference.excitation, waveform_sha256=reference.waveform_sha256,
+    )
+    if not ok:
+        raise ValueError("The two empty-pipe calibrations are incompatible. " + "; ".join(reasons))
+
+    load_calibration_arrays(reference, runs_dir)
+    assert current.time_s is not None and current.h_base is not None
+    assert reference.time_s is not None and reference.h_base is not None and reference.baseline_mad is not None
+    time_s = current.time_s
+    cfg = DetectionConfig.for_geometry(current.geometry, webaudio=current.audio.host_api_name == "WebAudio-Safari")
+    rate = current.excitation.sample_rate_hz
+    aligned = align_and_scale_sweep(
+        ir=np.interp(time_s, reference.time_s, reference.h_base, left=0.0, right=0.0),
+        time_s=time_s,
+        ref_ir=current.h_base,
+        direct_slice=compute_direct_window_slice(time_s, cfg.direct_window_pre_ms, cfg.direct_window_post_ms),
+        max_shift_samples=round(cfg.max_alignment_shift_ms * rate / 1000.0),
+        gain_bounds=cfg.gain_bounds,
+        fs=rate,
+    )
+    if not aligned.valid or aligned.cancellation_db < cfg.min_cancellation_db:
+        raise ValueError("The empty captures have poor direct-path agreement. Check coupling and recapture.")
+
+    reference_on_current_grid, _ = resample_baseline_for_temperature(
+        aligned.ir_scaled, np.interp(time_s, reference.time_s, reference.baseline_mad), time_s,
+        reference.geometry.temperature_c, current.geometry.temperature_c,
+    )
+    residual_envelope = compute_envelope(current.h_base - reference_on_current_grid, cfg.use_hilbert_envelope)
+    if not np.all(np.isfinite(residual_envelope)):
+        raise ValueError("The calibration pair produced a non-finite empty-pipe difference.")
+
+    c = current.geometry.sound_speed_m_s
+    resolution_cm = 100.0 * c / (2.0 * current.excitation.effective_bandwidth_hz)
+    cap_time = current.cap.t_cap_s if current.cap is not None and current.cap.cap_valid else None
+    distance_cm = 100.0 * time_to_range_m(time_s, current.geometry, t_cap_s=cap_time)
+    interior = (distance_cm >= max(cfg.near_end_exclusion_cm, 1.5 * resolution_cm)) & (
+        distance_cm <= current.geometry.length_cm - max(cfg.far_end_margin_cm, 1.5 * resolution_cm)
+    )
+    if not np.any(interior):
+        raise ValueError("The two calibrations have no resolvable internal range for drift measurement.")
+
+    drift = {
+        "calibration_id": current.calibration_id,
+        "reference_calibration_id": reference_id,
+        "empty_pipe_drift_floor": float(np.max(residual_envelope[interior])),
+    }
+    # Write beside the calibration data so a newer active calibration cannot be overwritten.
+    drift_path = runs_dir / Path(current.open_npz_relpath).parent / "empty-pipe-drift.json"
+    atomic_write_json(drift_path, drift)
+    return drift
 
 
 def resolve_live_devices_for_session(
