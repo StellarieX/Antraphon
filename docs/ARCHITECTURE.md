@@ -20,7 +20,7 @@ ANTRAPHON decouples deterministic acoustic non-destructive testing (NDT) signal 
                                      ▼
   antraphon/detection.py    ── Signal-free short-pipe noise floor, cap-anchored range mapping,
                                      │  sidelobe & reverberation guards, always-on far-end shadowing,
-                                     │  empirical occlusion severity, quality gates & Dual-End Acoustic Fusion
+                                     │  relative acoustic response levels, quality gates & Dual-End Acoustic Fusion
                                      │
                                      ├──▶ antraphon/plots.py      ── Interactive Plotly X-Ray, Fusion & Matplotlib sheets
                                      ├──▶ antraphon/report.py     ── Self-contained printable HTML Field Inspection Report
@@ -74,7 +74,7 @@ $$f_{\text{cutoff}} = \frac{1.841\,c}{\pi D}, \qquad \Delta x_{\text{nominal}} \
 - **Always-on Far-End Shadowing & Near-End Dead-Zone Disambiguation:** Every valid scan computes fractional open-end echo attenuation (`far_end_shadowing_ratio`) and inspects near-end dead-zone energy:
   - **`CHECK NEAR END`:** Triggered when near-end echo energy crosses `10 σ` alongside `>= 50%` far-end attenuation (`Near-End Blockage Suspected (XX% Shadowing)`) or crosses `12 σ` with clean `>= 14 dB` cancellation (`Near-End Echo in Dead Zone (~X.X cm)`).
   - **`CHECK FAR END`:** Triggered when no interior peak crosses `6 σ` and far-end attenuation is `>= 20%` (`Far-End Attenuation (XX%)`) or a far-end differential peak occurs (`Far-End Change Noted`).
-- **Dual-Feature Empirical Occlusion Severity:** Combines reflection amplitude and far-end shadowing into `Low (Minor Discontinuity)`, `Moderate (Partial)`, or `High (Substantial Blockage)`.
+- **Acoustic response.** Reflection amplitude and available far-end echo reduction determine the relative level. Sizing a blockage requires separate measurement.
 - **Empirical Hardware Validation:** See [docs/BENCHMARKS.md](BENCHMARKS.md) for the complete 18-run hardware benchmark ledger and waveform evidence.
 
 ### Dual-End Acoustic Fusion (`fuse_bidirectional_scans`)
@@ -90,4 +90,4 @@ Combines an **End A** scan ($0 \to L$) with an opposite-end **End B** scan mappe
 - `runs/active_calibration.json` is written atomically (`tempfile` + `os.fsync` + `os.replace`) and references immutable calibration `.npz`/`.wav` artifacts under `runs/calibrations/<id>/`.
 - Failed calibration or rigid-cap attempts never overwrite an existing valid manifest.
 - WAV replay loads strictly the archived `scan_metadata.json` and `baseline_snapshot.npz` bundled inside the scan directory and never borrows the active live calibration.
-- Exported ZIP bundles package `ai_packet.json`, `scan_metadata.json`, `diagnostic_sheet.png`, `pipe_schematic.png`, `inspection_report.html`, `raw.wav`, and `FRONTIER_AI_PROMPT.txt` for out-of-pipeline multimodal analysis; `dsp_status`, `estimated_location_cm`, `occlusion_severity`, and `far_end_shadowing_ratio` remain owned solely by deterministic DSP.
+- Exported ZIP bundles package `ai_packet.json`, `scan_metadata.json`, `diagnostic_sheet.png`, `pipe_schematic.png`, `inspection_report.html`, `raw.wav`, and `FRONTIER_AI_PROMPT.txt` for out-of-pipeline multimodal analysis; `dsp_status`, `estimated_location_cm`, `acoustic_response`, and `far_end_shadowing_ratio` remain owned solely by deterministic DSP.

@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from antraphon.detection import acoustic_response_label
+
 ASSETS_LOGO = Path(__file__).resolve().parents[1] / "assets" / "ANTRAPHON_Logo.png"
 
 
@@ -47,9 +49,7 @@ def generate_inspection_report_html(
     loc_cm = packet.get("estimated_location_cm")
     spread_cm = packet.get("repeatability_spread_cm")
     nom_res_cm = packet.get("nominal_resolution_cm")
-    occlusion = packet.get("occlusion_severity") or (
-        "Clear" if status == "no_detectable_anomaly" else "Unavailable"
-    )
+    response = packet.get("acoustic_response") or acoustic_response_label(packet.get("occlusion_severity"))
     shadowing = packet.get("far_end_shadowing_ratio")
     pipe = packet.get("pipe", {})
     qm = packet.get("quality_metrics", {})
@@ -284,7 +284,7 @@ def generate_inspection_report_html(
   </div>
 
   <div class="grid">
-    <div class="metric"><div class="kicker">Occlusion Indicator</div><div class="m-val">{_esc(occlusion)}</div></div>
+    <div class="metric"><div class="kicker">Acoustic Evidence</div><div class="m-val">{_esc(response or '—')}</div></div>
     <div class="metric"><div class="kicker">Far-End Shadowing</div><div class="m-val">{shadow_str}</div></div>
     <div class="metric"><div class="kicker">Sweep Spread</div><div class="m-val">{spread_str}</div></div>
     <div class="metric"><div class="kicker">Direct Cancellation</div><div class="m-val">{_esc(qm.get('direct_cancellation_db', '—'))} dB</div></div>
@@ -343,7 +343,7 @@ def generate_inspection_report_html(
 
   <div class="footer">
     <span>ANTRAPHON Acoustic Reflectometry System</span>
-    <span>Occlusion severity is an empirical acoustic indicator, not certified geometric bore sizing.</span>
+    <span>Acoustic response combines echo strength and far-end echo reduction. Sizing a blockage requires separate measurement.</span>
   </div>
 </div>
 </body>

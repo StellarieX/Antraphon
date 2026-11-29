@@ -336,7 +336,7 @@ def _build_phone_html() -> str:
     <div class="big-val" id="resVal"></div>
   </div>
   <div class="metrics">
-    <div class="metric"><span>Occlusion</span><strong id="mOcc">—</strong></div>
+    <div class="metric"><span>Acoustic evidence</span><strong id="mOcc">—</strong></div>
     <div class="metric"><span>Spread</span><strong id="mSpread">—</strong></div>
     <div class="metric"><span>Cancellation</span><strong id="mCancel">—</strong></div>
     <div class="metric"><span>Sweeps Kept</span><strong id="mSweeps">—</strong></div>
@@ -627,7 +627,7 @@ async function renderScanResult(data) {{
   document.getElementById('resTitle').textContent = title;
   document.getElementById('resVal').textContent = val;
 
-  document.getElementById('mOcc').textContent = m.occlusion_severity || '—';
+  document.getElementById('mOcc').textContent = m.acoustic_response || '—';
   document.getElementById('mSpread').textContent = m.repeatability_spread_cm !== null ? m.repeatability_spread_cm + ' cm' : '—';
   document.getElementById('mCancel').textContent = (m.quality_metrics.direct_cancellation_db ?? '—') + ' dB';
   document.getElementById('mSweeps').textContent = (m.quality_metrics.kept_sweeps ?? '?') + ' / ' + (m.quality_metrics.total_sweeps ?? '?');

@@ -57,7 +57,7 @@ Every row below was verified by replaying the archived `raw.wav` + `scan_metadat
 
 ### A. Clean Empty-Pipe Controls (5 Runs — 0 / 5 Internal False Positives)
 
-| Batch | Scan ID | Physical Condition | DSP Verdict | Occlusion / Advisory | Far-End Drop | Direct Cancel | Direct SNR | Sweeps |
+| Batch | Scan ID | Physical Condition | DSP Verdict | Acoustic Response / Advisory | Far-End Drop | Direct Cancel | Direct SNR | Sweeps |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | :---: |
 | B0 | `150617Z_077490` | Empty open pipe | `no_detectable_anomaly` | `Clear` | `0.0%` | `14.27 dB` | `34.25 dB` | `5/5` |
 | B0 | `150633Z_1fcbf5` | Empty open pipe (`alpha=0.163` gain drop) | `inconclusive` | `Gated (< 12.0 dB scaled cancel)` | `—` | `11.30 dB` | `29.69 dB` | `5/5` |
@@ -67,19 +67,19 @@ Every row below was verified by replaying the archived `raw.wav` + `scan_metadat
 
 ### B. Interior Obstruction Localization (5 Runs — 4 / 4 Quality-Passing Localized, 1 Marginal Gated `inconclusive`)
 
-| Batch | Scan ID | Physical Object (Placement Label) | DSP Verdict | Est. Location | Sweep Spread (`max−min`) | Peak SNR | Severity Grade | Direct Cancel | Direct SNR | Sweeps |
+| Batch | Scan ID | Physical Object (Placement Label) | DSP Verdict | Est. Location | Sweep Spread (`max−min`) | Peak SNR | Acoustic Response | Direct Cancel | Direct SNR | Sweeps |
 | :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- | ---: | ---: | :---: |
 | B1 | `200146Z_6874ef` | Dense snack block near start | `inconclusive` (`RETRY`) | `—` | `—` | `—` | `Gated (< 12.0 dB floor)` | `11.85 dB` | `38.29 dB` | `5/5` |
-| B1 | `195702Z_12a4ce` | Ballpoint pen (mid-pipe) | `anomaly_detected` | **`13.71 cm`** | `0.00 cm` | `17.6 σ` | `Moderate (Partial)` | `19.30 dB` | `41.09 dB` | `5/5` |
-| B2 | `202018Z_7901fc` | Ballpoint pen (front `~7–10 cm`, body to `~21 cm`) | `anomaly_detected` | **`18.77 cm`** | `2.17 cm` | `6.2 σ` | `Moderate (Partial)` | `25.23 dB` | `41.30 dB` | `5/5` |
-| B0 | `155110Z_6c0c12` | Ballpoint pen (mid-pipe) | `anomaly_detected` | **`20.21 cm`** | `1.44 cm` | `12.6 σ` | `Moderate (Partial)` | `30.67 dB` | `42.62 dB` | `5/5` |
-| B0 | `155727Z_7731eb` | Thin cloth ID-card lanyard strap | `anomaly_detected` | **`29.23 cm`** | `0.36 cm` | `7.7 σ` | `Low (Minor Discontinuity)` | **`41.27 dB`** | `42.36 dB` | `5/5` |
+| B1 | `195702Z_12a4ce` | Ballpoint pen (mid-pipe) | `anomaly_detected` | **`13.71 cm`** | `0.00 cm` | `17.6 σ` | `Moderate acoustic response` | `19.30 dB` | `41.09 dB` | `5/5` |
+| B2 | `202018Z_7901fc` | Ballpoint pen (front `~7–10 cm`, body to `~21 cm`) | `anomaly_detected` | **`18.77 cm`** | `2.17 cm` | `6.2 σ` | `Moderate acoustic response` | `25.23 dB` | `41.30 dB` | `5/5` |
+| B0 | `155110Z_6c0c12` | Ballpoint pen (mid-pipe) | `anomaly_detected` | **`20.21 cm`** | `1.44 cm` | `12.6 σ` | `Moderate acoustic response` | `30.67 dB` | `42.62 dB` | `5/5` |
+| B0 | `155727Z_7731eb` | Thin cloth ID-card lanyard strap | `anomaly_detected` | **`29.23 cm`** | `0.36 cm` | `7.7 σ` | `Low acoustic response` | **`41.27 dB`** | `42.36 dB` | `5/5` |
 
 ### C. Near-End Dead-Zone Disambiguation (2 Runs — 2 / 2 Flagged `CHECK NEAR END`)
 
 Objects placed inside the `0–9.1 cm` speaker-to-microphone near-end guard cannot be directly localized from a single end without directional ambiguity. ANTRAPHON detects both **strong near-end dead-zone reflections** and **measured far-end echo attenuation** to advise inspecting the entrance or running an opposite-end **Dual-End Fusion** scan.
 
-| Batch | Scan ID | Physical Object (Placement Label) | DSP Verdict | Advisory / Severity | Near-End Peak | Far-End Drop | Direct Cancel | Direct SNR | Sweeps |
+| Batch | Scan ID | Physical Object (Placement Label) | DSP Verdict | Advisory / Acoustic Response | Near-End Peak | Far-End Drop | Direct Cancel | Direct SNR | Sweeps |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :---: |
 | B2 | `202205Z_c4afe1` | Plastic blockage plug (`~3 cm`, dead zone) | `anomaly_suspected` | **`Near-End Blockage Suspected (95% Shadowing)`** (`CHECK NEAR END`) | `13.2 σ` | **`95.5%`** | `15.57 dB` | `47.05 dB` | `5/5` |
 | B2 | `202052Z_eee10f` | Dense snack block (`~5 cm`, dead zone) | `anomaly_suspected` | **`Near-End Echo in Dead Zone (~6.1 cm)`** (`CHECK NEAR END`) | `15.5 σ` | `0.0%` | `14.04 dB` | `42.33 dB` | `5/5` |
@@ -88,7 +88,7 @@ Objects placed inside the `0–9.1 cm` speaker-to-microphone near-end guard cann
 
 Objects sitting within the open-termination margin (`~43–50 cm`) perturb or attenuate the open-end echo rather than forming an isolated interior peak.
 
-| Batch | Scan ID | Physical Object (Placement Label) | DSP Verdict | Advisory / Severity | Exit Peak | Far-End Drop | Direct Cancel | Direct SNR | Sweeps |
+| Batch | Scan ID | Physical Object (Placement Label) | DSP Verdict | Advisory / Acoustic Response | Exit Peak | Far-End Drop | Direct Cancel | Direct SNR | Sweeps |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :---: |
 | B0 | `160432Z_ad6650` | Ballpoint pen near exit (`~40 cm`) | `anomaly_suspected` | **`Far-End Attenuation (37%)`** (`CHECK FAR END`) | — | **`36.8%`** | `21.53 dB` | `26.76 dB` | `5/5` |
 | B1 | `200307Z_e9513a` | ID strap + metal hook near exit | `anomaly_suspected` | **`Far-End Attenuation (41%)`** (`CHECK FAR END`) | `54.9 σ` | **`41.0%`** | `25.94 dB` | `40.63 dB` | `5/5` |

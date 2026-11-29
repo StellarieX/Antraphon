@@ -47,12 +47,12 @@ Evaluated across **18 real hardware runs** on a **`50.0 cm × 25.0 mm` ID dry PV
   </picture>
 </p>
 
-| Validation Category (Runs) | Real Physical Objects Tested | Deterministic Verdict | Observed Measurement (Repeatability Spread) | Relative Severity / Advisory | Direct Cancellation | Sweeps Kept |
+| Validation Category (Runs) | Real Physical Objects Tested | Deterministic Verdict | Observed Measurement (Repeatability Spread) | Acoustic Response / Advisory | Direct Cancellation | Sweeps Kept |
 | :--- | :--- | :--- | :--- | :--- | :---: | :---: |
 | **Empty Controls (5 runs)** | Empty open pipe | `no_detectable_anomaly` (`3/5`) / `anomaly_suspected` (`1/5`) / `inconclusive` (`1/5`) | **`0 / 5` internal false positives** | `3/5 Clear` · `1/5 Far-End Change Noted` · `1/5` gated (`11.30 dB` gain drop) | `11.3 – 30.3 dB` | `5 / 5` |
 | **Near-End Dead Zone (2 runs)** | Plastic plug (`~3 cm`), dense block (`~5 cm`) | `anomaly_suspected` | **`95.5%` far-end attenuation** / **`15.5 σ`** @ `~6.1 cm` | **`CHECK NEAR END`** (Dead-Zone Disambiguation) | `14.0 – 15.6 dB` | `5 / 5` |
-| **Interior Mid-Pipe (4 runs)** | Ballpoint pen (3 runs), dense snack block (1 gated `inconclusive`) | `anomaly_detected` (`3/4`) / `inconclusive` (`1/4` @ `11.85 dB`) | **`13.7 cm`**, **`18.8 cm`** (`2.17 cm`), **`20.2 cm`** (`1.44 cm`) | **`Moderate (Partial)`** (`6.2 σ – 17.6 σ`) | `11.9 – 30.7 dB` | `5 / 5` |
-| **Low-Profile Interior (1 run)** | Thin fabric ID-card lanyard strap | `anomaly_detected` | **`29.2 cm`** (`0.36 cm` spread, `7.7 σ`) | **`Low (Minor Discontinuity)`** | **`41.27 dB`** | `5 / 5` |
+| **Interior Mid-Pipe (4 runs)** | Ballpoint pen (3 runs), dense snack block (1 gated `inconclusive`) | `anomaly_detected` (`3/4`) / `inconclusive` (`1/4` @ `11.85 dB`) | **`13.7 cm`**, **`18.8 cm`** (`2.17 cm`), **`20.2 cm`** (`1.44 cm`) | **`Moderate acoustic response`** (`6.2 σ – 17.6 σ`) | `11.9 – 30.7 dB` | `5 / 5` |
+| **Low-Profile Interior (1 run)** | Thin fabric ID-card lanyard strap | `anomaly_detected` | **`29.2 cm`** (`0.36 cm` spread, `7.7 σ`) | **`Low acoustic response`** | **`41.27 dB`** | `5 / 5` |
 | **Far-End Exit Zone (3 runs)** | Pen near exit (`~40 cm`), ID strap + metal hook, pen at exit | `anomaly_suspected` | **`36.8%`** & **`41.0%`** far-end drop / `10.1 σ` exit diff | **`CHECK FAR END`** (Far-End Attenuation / Change) | `21.5 – 25.9 dB` | `5 / 5` |
 | **Fault Rejection Gates (3 runs)** | Shifted fixture, standing-wave ring (`11.3 dB`), Sweep-0 tap | `inconclusive` | `null` (honestly rejected, `0` false positives) | **`RETRY`** (`0/5` sweeps, `<12 dB` cancel, or `<5/5` agreement) | `Gated` | `0/5 – 5/5` |
 
@@ -67,7 +67,7 @@ Evaluated across **18 real hardware runs** on a **`50.0 cm × 25.0 mm` ID dry PV
 | **Excitation & Acoustic Physics** | Geometry-adaptive **Farina Exponential Sine Sweep (ESS)** ($K = T / \ln(f_2/f_1)$; fast `0.30 s` sweeps / `~2.2 s` total capture for short pipes $\le 75\text{ cm}$) with signed self-convolution zero-lag normalization, `linear_chirp` fallback, plane-wave circular-duct first-mode cutoff advisory ($f_c = 1.841 c / (\pi D)$), and overlap-checked continuous duplex scheduling. |
 | **Multi-Platform Acquisition** | Native full-duplex PCM via `sounddevice` (PortAudio, WASAPI-preferred on Windows, Core Audio auto-fallback on macOS), explicit channel/rate negotiation, multichannel mic-array preservation, `+6 dB` linearity self-test, plus an HTTPS **Smartphone Full-Duplex Web Audio Bridge** (`phone_bridge.py`, `ScriptProcessorNode` `48 kHz` float32 PCM, `1.0–4.8 kHz` mobile-passband optimization, WebAudio AGC gain tolerance, and 1-second live **Coupling Quality Check**). |
 | **Core DSP Engine** | Linear `fftconvolve` deconvolution, negative-lag 2nd/3rd nonlinear harmonic separation diagnostics, 2nd-order Butterworth zero-phase filter-before-crop (`sosfiltfilt`), positive-peak-preferred coarse + parabolic + bounded least-squares **sub-sample fractional-delay alignment**, pre-normalization `A5/A1` sweep drift check, outlier rejection, robust median/MAD aggregation, and rate-scaled short-window **STFT distance-frequency mapping**. |
-| **Detection, Severity & Fusion** | Signal-free short-pipe noise estimation (preventing obstruction self-masking), rigid-cap acoustic length anchoring ($t_0 = t_{\text{cap}} - 2L/c$, zero double standoff subtraction), band-limited Gibbs sidelobe suppression, tentative reverberation-multiple annotation ($p=0$, $p=-S$), always-on **Far-End Shadowing** attenuation & dual-feature **Occlusion Severity** (`Low` / `Moderate` / `High` / `Far-End Attenuation`), and **Dual-End Acoustic Fusion** (`End A + End B`). |
+| **Detection & Fusion** | Signal-free short-pipe noise estimation (preventing obstruction self-masking), rigid-cap acoustic length anchoring ($t_0 = t_{\text{cap}} - 2L/c$, zero double standoff subtraction), band-limited Gibbs sidelobe suppression, tentative reverberation-multiple annotation ($p=0$, $p=-S$), always-on **Far-End Shadowing** attenuation & relative **Acoustic Response** (`Low` / `Moderate` / `High` / `Far-End Attenuation`), and **Dual-End Acoustic Fusion** (`End A + End B`). |
 | **Instrument Console & Reports** | Daylight Swiss-instrument Streamlit console (`app.py`) with QR pairing & 2-second live mobile mirror, interactive Plotly **Acoustic X-Ray Pipe Profile** (masked near-end dead zone & far-end margin), hoverable **Differential Reflectogram**, **3-Panel Diagnostic Sheet**, **Dual-End Fusion**, **Multi-Scan Comparison**, **Blind Verification Scorecard** (live MAE & FP% tracking), 1-click printable **HTML Field Inspection Report**, and portable **AI-Ready ZIP Bundle** (`FRONTIER_AI_PROMPT.txt` included). |
 
 ---
@@ -229,7 +229,7 @@ Runs **51 deterministic automated tests** without audio hardware, covering:
 - Fractional-delay alignment vs. integer alignment, positive-peak preference & true polarity-inversion rejection
 - WebAudio AGC scalar gain tolerance (`[0.08, 12.0]`) vs. strict desktop bounds (`[0.5, 2.0]`) & `5/5` WebAudio sweep agreement
 - Short-pipe (`50 cm × 25 mm`) signal-free noise estimation, `12.0 dB` cancellation floor & standing-wave plateau rejection
-- Dual-feature occlusion severity, near-end dead-zone disambiguation (`CHECK NEAR END`), far-end shadowing (`CHECK FAR END`), reverberation-multiple guard (`p=0`, `p=-S`, amplitude `<= 0.75 × primary`)
+- Relative acoustic response levels, near-end dead-zone disambiguation (`CHECK NEAR END`), far-end shadowing (`CHECK FAR END`), reverberation-multiple guard (`p=0`, `p=-S`, amplitude `<= 0.75 × primary`)
 - **Dual-End Acoustic Fusion** cross-verification & boundary blind-zone mitigation
 - Atomic calibration manifests, compatibility invalidation, metadata-isolated WAV replay, Plotly builders, HTML report generation, Blind Verification Scorecard, and ZIP export
 
@@ -238,7 +238,7 @@ Runs **51 deterministic automated tests** without audio hardware, covering:
 ## Target Applications & Scientific Scope
 
 - **Target Domains:** Residential & municipal plumbing blockage triage, HVAC ductwork inspection, underground/wall-embedded electrical conduit screening, industrial pneumatic & dry gas lines, and pre-excavation localization.
-- **Current Scope:** Bench evidence comes from one 50 cm × 25 mm dry PVC pipe. Localization accuracy, cross-session repeatability, other diameters, and installed networks need separate validation. Sweep spread measures within-capture repeatability. The occlusion labels describe acoustic evidence, with blockage area still to be calibrated.
+- **Current Scope:** Bench evidence comes from one 50 cm × 25 mm dry PVC pipe. Localization accuracy, cross-session repeatability, other diameters, and installed networks need separate validation. Sweep spread measures within-capture repeatability. The response levels summarize echo strength and available far-end echo reduction. Measuring blockage area requires separate calibration.
 - **Explicit Boundaries:** Not certified for industrial metrology, hairline wall cracks, liquid-filled pipes, or uncalibrated material/leak classification. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [STATUS.md](STATUS.md).
 
 ---

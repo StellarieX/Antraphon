@@ -26,6 +26,16 @@ from antraphon.dsp import (
 DSPStatus = Literal["anomaly_detected", "anomaly_suspected", "no_detectable_anomaly", "inconclusive"]
 
 
+def acoustic_response_label(legacy_label: str | None) -> str | None:
+    """Present an archived or current acoustic class without implying blockage size."""
+    return {
+        "Low (Minor Discontinuity)": "Low acoustic response",
+        "Moderate (Partial)": "Moderate acoustic response",
+        "High (Substantial Blockage)": "High acoustic response",
+        "Clear": None,
+    }.get(legacy_label, legacy_label)
+
+
 @dataclass
 class CandidatePeak:
     """Detected differential reflectogram peak with region, polarity, and reverberation metadata."""
@@ -80,6 +90,10 @@ class ScanAnalysisResult:
     occlusion_severity: str | None = None
     far_end_shadowing_ratio: float | None = None
 
+    @property
+    def acoustic_response(self) -> str | None:
+        return acoustic_response_label(self.occlusion_severity)
+
     def to_summary_dict(
         self, geometry: PipeGeometry, excitation: ExcitationConfig
     ) -> dict[str, Any]:
@@ -111,6 +125,7 @@ class ScanAnalysisResult:
                 else None
             ),
             "occlusion_severity": self.occlusion_severity,
+            "acoustic_response": self.acoustic_response,
             "far_end_shadowing_ratio": (
                 round(self.far_end_shadowing_ratio, 3)
                 if self.far_end_shadowing_ratio is not None
@@ -820,7 +835,7 @@ def analyze_scan(
         pct = int(round(far_shadowing * 100.0))
         warnings.append(
             f"Strong echo inside near-end dead zone (~{strong_near.distance_cm:.1f} cm, {strong_near.snr_sigma:.1f} σ) "
-            f"combined with {pct}% far-end blackout: likely substantial blockage near the pipe entrance "
+            f"combined with {pct}% far-end echo reduction: possible obstruction near the pipe entrance "
             "(scan from the opposite pipe end to localize cleanly)."
         )
         occlusion_note = f"Near-End Blockage Suspected ({pct}% Shadowing)"
@@ -840,7 +855,7 @@ def analyze_scan(
             )
         warnings.append(
             f"Far-end open-pipe echo attenuated by ~{pct}% with no confirmed peak inside "
-            f"{near_end_excl_cm:.0f}–{far_end_start_cm:.0f} cm; possible partial obstruction near the far end "
+            f"{near_end_excl_cm:.0f}–{far_end_start_cm:.0f} cm; possible obstruction near the far end "
             "(scan from the opposite pipe end to verify)."
         )
         occlusion_note = f"Far-End Attenuation ({pct}%)"
