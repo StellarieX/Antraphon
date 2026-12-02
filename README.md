@@ -17,7 +17,7 @@
   <a href="#key-capabilities">DSP &amp; Architecture</a> •
   <a href="#dual-end-acoustic-fusion">Dual-End Fusion</a> •
   <a href="#quick-start">Quick Start</a> •
-  <a href="#automated-tests">51 Automated Tests</a>
+  <a href="#automated-tests">Automated Tests</a>
 </p>
 
 ---
@@ -68,7 +68,7 @@ Evaluated across **18 real hardware runs** on a **`50.0 cm × 25.0 mm` ID dry PV
 | **Multi-Platform Acquisition** | Native full-duplex PCM via `sounddevice` (PortAudio, WASAPI-preferred on Windows, Core Audio auto-fallback on macOS), explicit channel/rate negotiation, multichannel mic-array preservation, `+6 dB` linearity self-test, plus an HTTPS **Smartphone Full-Duplex Web Audio Bridge** (`phone_bridge.py`, `ScriptProcessorNode` `48 kHz` float32 PCM, `1.0–4.8 kHz` mobile-passband optimization, WebAudio AGC gain tolerance, and 1-second live **Coupling Quality Check**). |
 | **Core DSP Engine** | Linear `fftconvolve` deconvolution, negative-lag 2nd/3rd nonlinear harmonic separation diagnostics, 2nd-order Butterworth zero-phase filter-before-crop (`sosfiltfilt`), positive-peak-preferred coarse + parabolic + bounded least-squares **sub-sample fractional-delay alignment**, pre-normalization `A5/A1` sweep drift check, outlier rejection, robust median/MAD aggregation, and rate-scaled short-window **STFT distance-frequency mapping**. |
 | **Detection, Severity & Fusion** | Signal-free short-pipe noise estimation (preventing obstruction self-masking), rigid-cap acoustic length anchoring ($t_0 = t_{\text{cap}} - 2L/c$, zero double standoff subtraction), band-limited Gibbs sidelobe suppression, tentative reverberation-multiple annotation ($p=0$, $p=-S$), always-on **Far-End Shadowing** attenuation & dual-feature **Occlusion Severity** (`Low` / `Moderate` / `High` / `Far-End Attenuation`), and **Dual-End Acoustic Fusion** (`End A + End B`). |
-| **Instrument Console & Reports** | Daylight Swiss-instrument Streamlit console (`app.py`) with QR pairing & 2-second live mobile mirror, interactive Plotly **Acoustic X-Ray Pipe Profile** (masked near-end dead zone & far-end margin), hoverable **Differential Reflectogram**, **3-Panel Diagnostic Sheet**, **Dual-End Fusion**, **Multi-Scan Comparison**, **Blind Verification Scorecard** (live MAE & FP% tracking), 1-click printable **HTML Field Inspection Report**, and portable **AI-Ready ZIP Bundle** (`FRONTIER_AI_PROMPT.txt` included). |
+| **Instrument Console & Reports** | Daylight Swiss-instrument Streamlit console (`app.py`) with QR pairing & 2-second live mobile mirror, interactive Plotly **Acoustic X-Ray Pipe Profile** (masked near-end dead zone & far-end margin), hoverable **Differential Reflectogram**, **3-Panel Diagnostic Sheet**, **Dual-End Fusion**, **Multi-Scan Comparison**, **Field Verification Scorecard** (localization MAE, false positives, misses, and unresolved outcomes), 1-click printable **HTML Field Inspection Report**, and portable **AI-Ready ZIP Bundle** (`FRONTIER_AI_PROMPT.txt` included). |
 
 ---
 
@@ -76,9 +76,11 @@ Evaluated across **18 real hardware runs** on a **`50.0 cm × 25.0 mm` ID dry PV
 
 Single-ended acoustic reflectometry inherently has a near-end speaker-to-microphone dead zone (`0–9 cm`) and a far-end open-termination margin (`43–50 cm` on a `50 cm` pipe). ANTRAPHON’s **Dual-End Acoustic Fusion** (`fuse_bidirectional_scans` in `antraphon/detection.py`) combines a scan from **End A** (`0 → L`) with an opposite-end scan from **End B** (coordinate-flipped via $x_A = L - x_B$ and threshold-normalized):
 
-- **Cross-Verification:** Independently confirms mid-pipe obstructions from both directions and reports the agreement spread $\Delta = |x_A - (L - x_B)|$.
-- **Boundary Recovery:** Obstructions sitting inside End A’s far-end shadowing zone (`CHECK FAR END`) are directly imaged cleanly from End B.
-- **Dual-Obstruction / Extended-Span Detection:** Distinguishes a single point blockage from two separate obstructions or an extended object spanning multiple resolution cells.
+Calibrate separately at each end. Label both scans with the same inspection ID and select opposite pipe ends in the desktop console or phone settings. For CLI scans use `--inspection-id <ID> --pipe-end A` or `--pipe-end B`. Use a new ID if the pipe or its contents change. Older unlabeled archives remain available for individual inspection and replay.
+
+- **Cross-verification:** Independent mid-pipe reflections that agree produce a fused position and an agreement difference $\Delta = |x_A - (L - x_B)|$.
+- **Coverage:** The union of both measured regions can extend coverage. The console reports direct coverage and overlap separately and scopes a clear result to measured regions.
+- **Separated peaks:** Widely separated positions are consistent with two obstructions or a single extended object and require physical verification.
 
 ---
 
@@ -101,7 +103,7 @@ Single-ended acoustic reflectometry inherently has a near-end speaker-to-microph
 │   ├── diagnostics.py         # Structured AI measurement packet + optional vision adapter & offline fallback
 │   ├── simulation.py          # Deterministic seeded synthetic pipe simulator (for automated tests)
 │   └── storage.py             # Scan persistence, curves.npz, scorecard log, isolated replay & ZIP export
-├── tests/                     # 51 deterministic pytest unit & integration tests
+├── tests/                     # Deterministic pytest unit and integration tests
 ├── docs/
 │   ├── ARCHITECTURE.md        # DSP mathematics, noise estimation, Dual-End Fusion & safety boundaries
 │   ├── BENCHMARKS.md          # Complete 18-run empirical hardware benchmark ledger & methodology
@@ -208,10 +210,12 @@ Every scan provides a 1-click **`Export ZIP (For AI)`** bundle containing:
 - `ai_packet.json` & `scan_metadata.json` (authoritative DSP metrics, quality gates, geometry, calibration)
 - `diagnostic_sheet.png` & `pipe_schematic.png` (3-panel signed/differential/STFT visual proof)
 - `inspection_report.html` (printable field inspection sheet)
-- `raw.wav` (archival float32 PCM)
+- `raw.wav` (archival float32 PCM) and `baseline_snapshot.npz` (the baseline arrays needed to replay)
 - `FRONTIER_AI_PROMPT.txt` (physics-grounded, evidence-constrained analysis prompt)
 
-Drop the ZIP into any multimodal frontier model for deep inspection without requiring API keys inside the app. (For automated CLI/headless pipelines, optional external vision-API credentials can still be configured via `.env` — see `.env.example`.)
+Extract the ZIP and pass the extracted directory to `python probe.py replay --wav <directory>`. The capture waveform configuration, baseline temperature, and acquisition identity travel with the bundle. The desktop console can replay archived scans and mirror the phone even when the host lacks a usable native audio pair.
+
+For separate multimodal review, attach the ZIP and its prompt to the model of your choice. With optional CLI vision API access (`.env.example`), the model selects from predefined hypotheses and verification steps. The DSP supplies the verdict and measured location.
 
 ---
 
@@ -221,7 +225,7 @@ Drop the ZIP into any multimodal frontier model for deep inspection without requ
 python -m pytest -q
 ```
 
-Runs **51 deterministic automated tests** without audio hardware, covering:
+Runs deterministic automated tests without audio hardware, covering:
 - `44.1 kHz` / `48 kHz` lag-to-distance & cap-anchored range conversion (no double standoff subtraction)
 - Farina ESS self-convolution zero-lag normalization & negative-lag 2nd/3rd harmonic separation
 - Fractional-delay alignment vs. integer alignment, positive-peak preference & true polarity-inversion rejection

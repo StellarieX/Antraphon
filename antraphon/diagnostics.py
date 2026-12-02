@@ -6,42 +6,32 @@ import base64
 import json
 import os
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from antraphon.config import ExcitationConfig, PipeGeometry
 from antraphon.detection import ScanAnalysisResult
 
+HYPOTHESES = {
+    "impedance_change": "A local impedance change could contribute to a repeatable reflection.",
+    "boundary_change": "A changed termination or near-end coupling could contribute to a boundary reflection.",
+    "reverberation": "Secondary echoes could come from reverberation.",
+    "unstable_coupling": "Fixture motion or unstable acoustic coupling could affect the measurement.",
+    "capture_quality": "Clipping, weak signal, or audio processing could obscure evidence.",
+}
+VERIFICATION_STEPS = {
+    "repeat_scan": "Repeat the scan with the fixture held fixed.",
+    "check_coupling": "Check coupling and audio levels, then recalibrate and repeat the scan.",
+    "inspect_pipe_ends": "Inspect the pipe ends and repeat from the opposite end if accessible.",
+    "known_reference": "Check sensitivity with a known reference at a measured position.",
+}
 MULTIMODAL_DIAGNOSTIC_PROMPT = (
-    "You are an acoustic NDT diagnostic assistant reviewing an air-filled PVC pipe reflectometry scan. "
-    "Examine the supplied signed reflectogram, differential reflectogram, distance-frequency acoustic map "
-    "and numerical DSP measurements together. Do not interpret magnitude-map colors as phase, absolute "
-    "impedance or verified material signatures. Identify visually supported patterns, explain how they "
-    "agree or disagree with the quantitative evidence, flag noise, multipath, calibration problems or "
-    "ambiguous echoes, and propose the next useful verification test. Treat DSP status and distance as "
-    "authoritative measured outputs; never replace them with an estimate inferred from pixels. If DSP is "
-    "inconclusive, report inconclusive. If no detectable anomaly is found, do not imply the pipe is "
-    "defect-free. Use \"possible obstruction or impedance discontinuity\" when the specific fault type "
-    "is unverified. Never claim leak detection or phase-based classification unless validated_fault_classes "
-    "and the evidence support it. Distinguish observations, hypotheses and limitations. Do not invent data, "
-    "confidence percentages, defect dimensions or safety certifications. Return only valid JSON matching "
-    "the requested schema:\n"
-    "{\n"
-    '  "summary": "Short evidence-based interpretation",\n'
-    '  "observations": ["Observable pattern with supporting plot or feature"],\n'
-    '  "possible_explanations": ["Hypothesis, not confirmed diagnosis"],\n'
-    '  "limitations": ["Relevant uncertainty or missing evidence"],\n'
-    '  "recommended_next_test": "One practical next step"\n'
-    "}"
-)
-
-REQUIRED_REPORT_KEYS = (
-    "summary",
-    "observations",
-    "possible_explanations",
-    "limitations",
-    "recommended_next_test",
+    "Inspect the acoustic plots and DSP packet to choose plausible hypotheses and a verification step. "
+    "Return only a JSON object with keys hypotheses (an array of codes) and next_test (one code). "
+    f"Hypothesis choices: {json.dumps(HYPOTHESES)}. "
+    f"Verification choices: {json.dumps(VERIFICATION_STEPS)}. "
+    "Use an empty hypotheses array if the evidence does not support any of the choices."
 )
 
 
@@ -75,69 +65,21 @@ def build_ai_measurement_packet(
 
 
 def validate_model_json_response(raw_text: str) -> dict[str, Any]:
-    """Parse and strictly validate model JSON output against the required 5-field schema."""
+    """Validate model selections against the vocabulary used in field reports."""
     text = raw_text.strip()
-    # Strip optional markdown code fences if a model wraps valid JSON
     fence_match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.S)
-    if fence_match:
-        text = fence_match.group(1).strip()
-
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Model returned invalid JSON: {exc}") from exc
-
-    if not isinstance(parsed, dict):
-        raise ValueError("Model JSON root must be an object.")
-
-    for key in REQUIRED_REPORT_KEYS:
-        if key not in parsed:
-            raise ValueError(f"Missing required report key: '{key}'.")
-
-    if not isinstance(parsed["summary"], str) or not parsed["summary"].strip():
-        raise ValueError("'summary' must be a non-empty string.")
-    if not isinstance(parsed["recommended_next_test"], str) or not parsed["recommended_next_test"].strip():
-        raise ValueError("'recommended_next_test' must be a non-empty string.")
-
-    for list_key in ("observations", "possible_explanations", "limitations"):
-        val = parsed[list_key]
-        if not isinstance(val, list) or not all(isinstance(item, str) and item.strip() for item in val):
-            raise ValueError(f"'{list_key}' must be a list of non-empty strings.")
-
-    return {
-        "summary": parsed["summary"].strip(),
-        "observations": [s.strip() for s in parsed["observations"]],
-        "possible_explanations": [s.strip() for s in parsed["possible_explanations"]],
-        "limitations": [s.strip() for s in parsed["limitations"]],
-        "recommended_next_test": parsed["recommended_next_test"].strip(),
-    }
-
-
-def validate_report_consistency(validated: dict[str, Any], packet: dict[str, Any]) -> None:
-    """Reject external model reports that contradict authoritative DSP status or claim unvalidated faults."""
-    status = str(packet.get("dsp_status", "inconclusive"))
-    summary_low = validated["summary"].lower()
-    full_low = "\n".join(
-        [validated["summary"], *validated["observations"], *validated["possible_explanations"]]
-    ).lower()
-    validated_classes = {str(c).lower() for c in packet.get("validated_fault_classes", [])}
-
-    if "leak" not in validated_classes:
-        if re.search(r"\b(confirmed\s+leak|leak\s+detected|active\s+leak|water\s+leak)\b", full_low):
-            raise ValueError("Model claimed an unvalidated leak diagnosis.")
-
-    if status == "anomaly_detected":
-        if re.search(r"\b(no\s+obstruction|no\s+detectable\s+anomaly|pipe\s+is\s+clear|completely\s+clear)\b", summary_low):
-            raise ValueError("Model summary contradicted authoritative anomaly_detected status.")
-    elif status == "anomaly_suspected":
-        if re.search(r"\b(no\s+obstruction|no\s+detectable\s+anomaly|pipe\s+is\s+clear|completely\s+clear)\b", summary_low):
-            raise ValueError("Model summary contradicted authoritative anomaly_suspected status.")
-    elif status in ("inconclusive", "no_detectable_anomaly"):
-        if re.search(
-            r"\b(obstruction|blockage|anomaly)\s+(detected|located|confirmed)\s+(at|near)\s+\d+(?:\.\d+)?\s*cm\b",
-            summary_low,
-        ):
-            raise ValueError(f"Model asserted a localized defect despite authoritative status '{status}'.")
+    parsed = json.loads(fence_match[1] if fence_match else text)
+    if not isinstance(parsed, dict) or set(parsed) != {"hypotheses", "next_test"}:
+        raise ValueError("Expected model hypothesis and verification codes.")
+    hypotheses = parsed["hypotheses"]
+    if not isinstance(hypotheses, list) or not all(
+        isinstance(code, str) and code in HYPOTHESES for code in hypotheses
+    ):
+        raise ValueError("Unknown model hypothesis code.")
+    next_test = parsed["next_test"]
+    if not isinstance(next_test, str) or next_test not in VERIFICATION_STEPS:
+        raise ValueError("Unknown model verification code.")
+    return {"hypotheses": list(dict.fromkeys(hypotheses)), "next_test": next_test}
 
 
 def generate_offline_fallback_report(
@@ -165,7 +107,7 @@ def generate_offline_fallback_report(
 
     if status == "anomaly_detected" and loc_cm is not None:
         summary = (
-            f"Deterministic offline summary: repeatable differential reflection detected at an "
+            f"DSP summary: repeatable differential reflection detected at an "
             f"estimated location of {loc_cm:.1f} cm from the pipe entrance "
             f"(possible obstruction or impedance discontinuity)."
         )
@@ -194,7 +136,7 @@ def generate_offline_fallback_report(
         recommended_next = "Check the pipe ends or repeat the scan from the opposite end if accessible."
     elif status == "no_detectable_anomaly":
         summary = (
-            "Deterministic offline summary: valid scan completed with no repeatable internal "
+            "DSP summary: valid scan completed with no repeatable internal "
             "differential peak above the configured threshold; this is not proof that the pipe is defect-free."
         )
         if far_end_cands:
@@ -211,7 +153,7 @@ def generate_offline_fallback_report(
         )
     else:
         summary = (
-            "Deterministic offline summary: scan is inconclusive due to calibration, coupling, "
+            "DSP summary: scan is inconclusive due to calibration, coupling, "
             "noise, clipping, or repeatability gate failure; no location estimate is reported."
         )
         possible_explanations = [
@@ -374,9 +316,6 @@ def run_multimodal_diagnostics(
     Never allows the external model to override ``authoritative_dsp_status`` or
     ``authoritative_location_cm``. Never breaks callers on network, SDK, or malformed JSON errors.
     """
-    status = str(packet.get("dsp_status", "inconclusive"))
-    loc_cm = packet.get("estimated_location_cm")
-
     if not opt_in_external_upload:
         return generate_offline_fallback_report(
             packet, api_error="External multimodal image upload disabled (opt-in required)."
@@ -427,19 +366,15 @@ def run_multimodal_diagnostics(
             return generate_offline_fallback_report(packet, api_error="No configured AI provider.")
 
         validated = validate_model_json_response(raw_text)
-        validate_report_consistency(validated, packet)
-        return DiagnosticReport(
+        report = generate_offline_fallback_report(packet)
+        return replace(
+            report,
             source="multimodal_api",
             provider=used_provider,
             model=used_model,
-            authoritative_dsp_status=status,
-            authoritative_location_cm=loc_cm,
-            summary=validated["summary"],
-            observations=validated["observations"],
-            possible_explanations=validated["possible_explanations"],
-            limitations=validated["limitations"],
-            recommended_next_test=validated["recommended_next_test"],
-            api_error=None,
+            possible_explanations=[HYPOTHESES[code] for code in validated["hypotheses"]],
+            limitations=report.limitations[1:],
+            recommended_next_test=VERIFICATION_STEPS[validated["next_test"]],
         )
     except Exception as exc:
         return generate_offline_fallback_report(

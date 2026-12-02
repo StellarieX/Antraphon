@@ -18,7 +18,7 @@ from antraphon.audio import (
     recommend_default_devices,
     run_two_level_selftest,
     save_wav,
-    select_stable_input_channel,
+    select_calibration_channel,
 )
 from antraphon.calibration import (
     attach_cap_calibration,
@@ -27,7 +27,7 @@ from antraphon.calibration import (
     resolve_live_devices_for_session,
     validate_calibration_compatibility,
 )
-from antraphon.config import DetectionConfig, ExcitationConfig, PipeGeometry
+from antraphon.config import DetectionConfig, ExcitationConfig, InspectionPosition, PipeGeometry
 from antraphon.detection import analyze_scan
 from antraphon.diagnostics import build_ai_measurement_packet, run_multimodal_diagnostics
 from antraphon.dsp import process_sweep_segments
@@ -199,22 +199,14 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         output_channels=audio_cfg.output_channels,
         selected_output_channel=audio_cfg.selected_output_channel,
     )
-    capture = play_and_record(schedule.playback_2d, audio_cfg)
-
-    # Select one stable channel during calibration if mic array captured multiple channels
-    if capture.raw_audio.shape[1] > 1:
-        best_ch = select_stable_input_channel(capture.raw_audio)
-        audio_cfg.selected_input_channel = best_ch
-        selected_mono = capture.raw_audio[:, best_ch].astype(np.float64)
-    else:
-        selected_mono = capture.selected_mono
+    capture = select_calibration_channel(play_and_record(schedule.playback_2d, audio_cfg))
 
     session, _ = build_open_calibration(
         raw_audio=capture.raw_audio,
-        selected_mono=selected_mono,
+        selected_mono=capture.selected_mono,
         schedule=schedule,
         sweep=sweep,
-        audio_cfg=audio_cfg,
+        audio_cfg=capture.audio_config,
         geometry=geometry,
         det_cfg=DetectionConfig.for_geometry(geometry),
         runs_dir=runs_dir,
@@ -244,7 +236,7 @@ def cmd_calibrate_cap(args: argparse.Namespace) -> int:
         output_channels=session.audio.output_channels,
         selected_output_channel=session.audio.selected_output_channel,
     )
-    capture = play_and_record(schedule.playback_2d, session.audio)
+    capture = play_and_record(schedule.playback_2d, session.audio, retry_fallback_on_duplex_error=False)
     _, cap_data = attach_cap_calibration(
         open_session=session,
         raw_audio=capture.raw_audio,
@@ -261,6 +253,7 @@ def cmd_calibrate_cap(args: argparse.Namespace) -> int:
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
+    inspection = InspectionPosition.parse(getattr(args, "inspection_id", ""), getattr(args, "pipe_end", ""))
     runs_dir = Path(args.runs_dir)
     session = load_active_calibration(runs_dir)
     ok, reasons = resolve_live_devices_for_session(session)
@@ -281,7 +274,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         )
         return 2
 
-    det_cfg = DetectionConfig.for_geometry(session.geometry)
+    det_cfg = DetectionConfig.for_geometry(current_geometry)
     sweep = generate_excitation(session.excitation)
     schedule = build_playback_schedule(
         sweep,
@@ -289,7 +282,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         output_channels=session.audio.output_channels,
         selected_output_channel=session.audio.selected_output_channel,
     )
-    capture = play_and_record(schedule.playback_2d, session.audio)
+    capture = play_and_record(schedule.playback_2d, session.audio, retry_fallback_on_duplex_error=False)
     segments = segment_continuous_recording(capture.selected_mono, schedule)
     clip_flags = [
         bool(np.mean(np.abs(seg.samples) >= det_cfg.clip_threshold) > det_cfg.max_clipping_fraction)
@@ -325,6 +318,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         raw_is_silent=capture.is_silent,
         stream_flags=capture.status_flags,
         baseline_temperature_c=session.geometry.temperature_c,
+        inspection=inspection,
     )
     scan_dir = runs_dir / "scans" / scan_id
     plots = generate_all_scan_plots(result, current_geometry, session.excitation, scan_dir)
@@ -354,9 +348,10 @@ def cmd_scan(args: argparse.Namespace) -> int:
 def cmd_replay(args: argparse.Namespace) -> int:
     runs_dir = Path(args.runs_dir)
     result, session, raw_audio = replay_saved_scan(Path(args.wav), runs_dir=runs_dir)
+    assert result.capture is not None
     out_dir = runs_dir / "scans" / result.scan_id
-    plots = generate_all_scan_plots(result, session.geometry, session.excitation, out_dir)
-    packet = build_ai_measurement_packet(result, session.geometry, session.excitation)
+    plots = generate_all_scan_plots(result, session.geometry, result.capture.excitation, out_dir)
+    packet = build_ai_measurement_packet(result, session.geometry, result.capture.excitation)
     report = run_multimodal_diagnostics(
         packet=packet,
         image_paths=[plots["diagnostic_sheet"]],
@@ -532,6 +527,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap.set_defaults(func=cmd_calibrate_cap)
 
     p_scan = sub.add_parser("scan", help="Run live pipe scan against active calibration.")
+    p_scan.add_argument("--inspection-id", default="", help="ID shared by both ends of one pipe inspection.")
+    p_scan.add_argument("--pipe-end", choices=["A", "B"], default="", help="Orientation for dual-end fusion.")
     p_scan.add_argument("--temp-c", type=float, help="Current pipe air temperature in degrees Celsius.")
     p_scan.add_argument("--enable-ai", action="store_true", help="Opt in to sending PNG+JSON to configured AI API.")
     p_scan.add_argument("--export-zip", action="store_true", help="Export scan bundle ZIP.")

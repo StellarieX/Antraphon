@@ -9,6 +9,24 @@ from typing import Any, Literal
 SCHEMA_VERSION = "1.0.0"
 
 
+@dataclass(frozen=True)
+class InspectionPosition:
+    """Operator-assigned identity for one pipe in one inspection."""
+
+    inspection_id: str
+    pipe_end: Literal["A", "B"]
+
+    @classmethod
+    def parse(cls, inspection_id: str = "", pipe_end: str = "") -> InspectionPosition | None:
+        inspection_id = inspection_id.strip()
+        pipe_end = pipe_end.strip().upper()
+        if not inspection_id and not pipe_end:
+            return None
+        if not inspection_id or len(inspection_id) > 80 or pipe_end not in ("A", "B"):
+            raise ValueError("Enter an inspection ID of 1–80 characters and select pipe end A or B.")
+        return cls(inspection_id, pipe_end)
+
+
 def speed_of_sound_m_s(temperature_c: float = 20.0) -> float:
     """Return dry-air speed of sound in m/s using the linear approximation."""
     return 331.3 + 0.606 * float(temperature_c)

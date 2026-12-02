@@ -7,6 +7,7 @@ import re
 import threading
 import uuid
 import zipfile
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -14,9 +15,15 @@ from typing import Any
 import numpy as np
 
 from antraphon.audio import load_wav, save_wav
-from antraphon.calibration import CalibrationSession, atomic_write_json, load_calibration_arrays
-from antraphon.config import SCHEMA_VERSION, DetectionConfig
-from antraphon.detection import ScanAnalysisResult, analyze_scan
+from antraphon.calibration import (
+    CalibrationSession,
+    atomic_write_json,
+    load_calibration_arrays,
+    validate_saved_cap_timing,
+)
+from antraphon.config import SCHEMA_VERSION, DetectionConfig, ExcitationConfig, InspectionPosition
+from antraphon.detection import ScanAnalysisResult, ScanCapture, analyze_scan
+from antraphon.diagnostics import generate_offline_fallback_report
 from antraphon.dsp import process_sweep_segments
 from antraphon.excitation import (
     build_playback_schedule,
@@ -48,7 +55,16 @@ def save_scan_artifacts(
     raw_wav_path = scan_dir / "raw.wav"
     save_wav(raw_wav_path, raw_audio, session.audio.sample_rate_hz)
 
-    packet = result.to_summary_dict(session.geometry, session.excitation)
+    capture = result.capture or ScanCapture(result.scan_id, result.mode, session.excitation)
+    capture = replace(
+        capture,
+        baseline_temperature_c=(
+            baseline_temperature_c if baseline_temperature_c is not None
+            else capture.baseline_temperature_c if capture.baseline_temperature_c is not None
+            else session.geometry.temperature_c
+        ),
+    )
+    packet = replace(result, capture=capture).to_summary_dict(session.geometry, capture.excitation)
     atomic_write_json(scan_dir / "ai_packet.json", packet)
 
     # Save complete self-contained replay metadata (calibration snapshot + arrays reference)
@@ -56,18 +72,18 @@ def save_scan_artifacts(
         "schema_version": SCHEMA_VERSION,
         "scan_id": result.scan_id,
         "created_utc": datetime.now(timezone.utc).isoformat(),
-        "original_mode": result.mode,
-        "baseline_temperature_c": (
-            float(baseline_temperature_c)
-            if baseline_temperature_c is not None
-            else float(session.geometry.temperature_c)
-        ),
+        "original_mode": capture.source_mode,
+        "capture": {
+            **capture.identity_dict(),
+            "excitation": capture.excitation.to_dict(),
+            "detection": capture.detection.to_dict() if capture.detection else None,
+            "stream_flags": list(capture.stream_flags),
+        },
+        "baseline_temperature_c": capture.baseline_temperature_c,
         "calibration_manifest": session.to_manifest_dict(),
         "raw_wav": raw_wav_path.name,
         "summary": packet,
     }
-    atomic_write_json(scan_dir / "scan_metadata.json", replay_meta)
-
     # Also copy baseline arrays snapshot inside scan_dir so replay never depends on active session
     if session.h_base is not None and session.baseline_mad is not None and session.time_s is not None:
         np.savez_compressed(
@@ -92,8 +108,9 @@ def save_scan_artifacts(
             length_cm=np.array([session.geometry.length_cm], dtype=np.float64),
         )
 
-    if ai_report is not None:
-        atomic_write_json(scan_dir / "ai_report.json", ai_report)
+    if ai_report is None:
+        ai_report = generate_offline_fallback_report(packet).to_dict()
+    atomic_write_json(scan_dir / "ai_report.json", ai_report)
 
     if plot_paths:
         manifest_plots = {k: str(v.name) for k, v in plot_paths.items() if v.is_file()}
@@ -109,6 +126,7 @@ def save_scan_artifacts(
         calibration_id=session.calibration_id,
         audio_summary=audio_label,
     )
+    atomic_write_json(scan_dir / "scan_metadata.json", replay_meta)
 
     if update_latest:
         atomic_write_json(
@@ -179,8 +197,11 @@ def append_verification_trial(
     actual_cm: float | None,
     occlusion_severity: str | None = None,
     note: str = "",
+    capture: ScanCapture | None = None,
 ) -> dict[str, Any]:
-    """Append a blind verification trial with computed absolute error."""
+    """Record ruler ground truth, replacing previous entries for the same physical capture."""
+    if capture is not None and capture.source_mode != "live":
+        raise ValueError("Field verification requires a physical capture.")
     with _VERIFICATION_LOG_LOCK:
         log_path = runs_dir / "verification_log.json"
         trials = _read_verification_log_safe(log_path, backup_on_corrupt=True)
@@ -199,9 +220,40 @@ def append_verification_trial(
             "occlusion_severity": occlusion_severity or "",
             "note": note.strip(),
         }
+        if capture is not None:
+            entry.update(capture.identity_dict())
+            trials = [trial for trial in trials if trial.get("capture_id") != capture.capture_id]
         trials.append(entry)
         atomic_write_json(log_path, {"trials": trials})
         return entry
+
+
+def load_scan_capture(metadata: dict[str, Any], session: CalibrationSession, fallback_id: str) -> ScanCapture:
+    """Restore capture metadata, including archives written before capture metadata existed."""
+    capture = metadata.get("capture") or {}
+    original_id = str(metadata.get("scan_id", fallback_id))
+    original_id = re.sub(r"^(?:replay_)+", "", original_id) or fallback_id
+    original_mode = metadata.get("original_mode")
+    if original_mode not in ("live", "synthetic"):
+        original_mode = session.mode
+    excitation = session.excitation
+    if capture.get("excitation"):
+        excitation = ExcitationConfig.from_dict(capture["excitation"])
+    elif session.audio.host_api_name == "WebAudio-Safari":
+        total = metadata.get("summary", {}).get("quality_metrics", {}).get("total_sweeps")
+        if isinstance(total, int) and 1 <= total <= 9:
+            excitation = replace(excitation, repetitions=total)
+    detection = capture.get("detection")
+    baseline_temperature = metadata.get("baseline_temperature_c")
+    return ScanCapture(
+        capture_id=str(capture.get("capture_id") or original_id),
+        source_mode=str(capture.get("source_mode") or original_mode),
+        excitation=excitation,
+        baseline_temperature_c=float(baseline_temperature) if baseline_temperature is not None else None,
+        detection=DetectionConfig(**detection) if detection is not None else None,
+        stream_flags=tuple(capture.get("stream_flags", ())),
+        inspection=InspectionPosition.parse(capture.get("inspection_id") or "", capture.get("pipe_end") or ""),
+    )
 
 
 def replay_saved_scan(
@@ -221,7 +273,9 @@ def replay_saved_scan(
 
     raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
     session = CalibrationSession.from_manifest_dict(raw_meta["calibration_manifest"])
-    det_cfg = det_cfg or DetectionConfig.for_geometry(
+    capture = load_scan_capture(raw_meta, session, scan_dir.name)
+    validate_saved_cap_timing(session, capture.baseline_temperature_c)
+    det_cfg = det_cfg or capture.detection or DetectionConfig.for_geometry(
         session.geometry,
         webaudio=(session.audio.host_api_name == "WebAudio-Safari"),
     )
@@ -247,16 +301,16 @@ def replay_saved_scan(
             f"({session.audio.sample_rate_hz} Hz)."
         )
 
-    if raw_audio.ndim == 2:
-        sel = min(max(0, session.audio.selected_input_channel), raw_audio.shape[1] - 1)
-        mono = raw_audio[:, sel]
-    else:
-        mono = raw_audio
+    selected_channel = session.audio.selected_input_channel
+    channel_count = raw_audio.shape[1] if raw_audio.ndim == 2 else 1
+    if not 0 <= selected_channel < channel_count:
+        raise ValueError(f"Replay WAV is missing its calibrated input channel ({selected_channel}).")
+    mono = raw_audio[:, selected_channel] if raw_audio.ndim == 2 else raw_audio
 
-    sweep = generate_excitation(session.excitation)
+    sweep = generate_excitation(capture.excitation)
     schedule = build_playback_schedule(
         sweep,
-        repetitions=session.excitation.repetitions,
+        repetitions=capture.excitation.repetitions,
         output_channels=session.audio.output_channels,
         selected_output_channel=session.audio.selected_output_channel,
     )
@@ -281,17 +335,14 @@ def replay_saved_scan(
     clip_frac = float(np.mean(np.abs(mono) >= det_cfg.clip_threshold)) if len(mono) else 0.0
     is_silent = peak_abs < 1e-4 or rms < 1e-5
 
-    orig_scan_id = str(raw_meta.get("scan_id", scan_dir.name))
-    base_scan_id = re.sub(r"^(?:replay_)+", "", orig_scan_id) or scan_dir.name
-    base_temp_raw = raw_meta.get("baseline_temperature_c")
     result = analyze_scan(
-        scan_id=f"replay_{base_scan_id}",
+        scan_id=f"replay_{capture.capture_id}",
         mode="replay",
         scan_agg=scan_agg,
         h_base=session.h_base,
         baseline_mad=session.baseline_mad,
         geometry=session.geometry,
-        excitation=session.excitation,
+        excitation=capture.excitation,
         det_cfg=det_cfg,
         calibration_valid=session.valid,
         t_cap_s=session.cap.t_cap_s if (session.cap and session.cap.cap_valid) else None,
@@ -302,8 +353,12 @@ def replay_saved_scan(
         raw_clipping_fraction=clip_frac,
         raw_is_silent=is_silent,
         extra_warnings=[f"Replayed from recorded WAV ({wav_path.name}) using its own saved metadata."],
-        baseline_temperature_c=(float(base_temp_raw) if base_temp_raw is not None else None),
+        stream_flags=list(capture.stream_flags),
+        baseline_temperature_c=capture.baseline_temperature_c,
     )
+    if capture.source_mode == "synthetic":
+        result.warnings.insert(0, "SYNTHETIC SOURCE: replayed simulated audio.")
+    result.capture = replace(capture, detection=det_cfg)
     return result, session, raw_audio
 
 
@@ -320,7 +375,7 @@ Strict Physics & Honesty Rules:
 4. Do not invent confidence percentages or exact blockage dimensions beyond the measured data.
 
 Provide a concise, high-signal report with:
-1. Executive Verdict (`dsp_status`, location ± spread if detected, occlusion indicator, sweeps accepted)
+1. Executive Verdict (`dsp_status`, location and sweep spread if detected, occlusion indicator, sweeps accepted)
 2. Plot & Metric Cross-Check (Signed Reflectogram, Differential Envelope vs Threshold, STFT passband)
 3. Signal Quality & Confounders (direct cancellation dB, SNR, gain alpha/drift, dead zone, cap anchor status)
 4. Ranked Physical Hypotheses (clearly labeled as unconfirmed hypotheses)
@@ -333,7 +388,7 @@ def export_scan_bundle_zip(scan_dir: Path, output_zip: Path | None = None) -> Pa
     if not scan_dir.is_dir():
         raise FileNotFoundError(f"Scan directory does not exist: {scan_dir}")
     prompt_path = scan_dir / "FRONTIER_AI_PROMPT.txt"
-    prompt_path.write_text(FRONTIER_AI_PROMPT, encoding="utf-8")
+    prompt_path.write_text(FRONTIER_AI_PROMPT, encoding="utf-8", newline="\n")
     zip_path = output_zip or (scan_dir / f"{scan_dir.name}_bundle.zip")
     with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for file_path in sorted(scan_dir.rglob("*")):

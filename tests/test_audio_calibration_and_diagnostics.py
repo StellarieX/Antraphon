@@ -358,22 +358,17 @@ def test_multimodal_api_failure_and_malformed_json_fallback(tmp_path: Path) -> N
     assert rep_bad_json.api_error is not None
 
     # 4. Valid JSON -> parsed cleanly, authoritative DSP fields preserved
-    good_json = json.dumps(
-        {
-            "summary": "Repeatable reflection aligns with differential envelope peak near 48.2 cm.",
-            "observations": ["Envelope peak exceeds threshold near 48.2 cm."],
-            "possible_explanations": ["Possible obstruction or impedance discontinuity."],
-            "limitations": ["Single synthetic test case."],
-            "recommended_next_test": "Move stopper to verify peak tracking.",
-        }
-    )
+    good_json = '{"hypotheses": ["impedance_change"], "next_test": "repeat_scan"}'
     rep_ok = run_multimodal_diagnostics(
-        packet, [dummy_png], opt_in_external_upload=True, provider_caller=lambda _p, _i: good_json
+        packet, [dummy_png], opt_in_external_upload=True, provider_caller=lambda _p, _i: good_json,
     )
     assert rep_ok.source == "multimodal_api"
     assert rep_ok.authoritative_dsp_status == "anomaly_detected"
     assert rep_ok.authoritative_location_cm == 48.2
-    assert validate_model_json_response(good_json)["summary"].startswith("Repeatable")
+    assert "48.2 cm" in rep_ok.summary
+    assert rep_ok.summary == rep_off.summary
+    assert rep_ok.recommended_next_test == "Repeat the scan with the fixture held fixed."
+    assert validate_model_json_response(good_json)["hypotheses"] == ["impedance_change"]
 
 
 def test_field_inspection_report_interactive_plots_and_verification_log(tmp_path: Path) -> None:

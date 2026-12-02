@@ -30,7 +30,7 @@ from antraphon.calibration import (
     load_active_calibration,
     validate_calibration_compatibility,
 )
-from antraphon.config import AudioDeviceConfig, DetectionConfig, ExcitationConfig, PipeGeometry
+from antraphon.config import AudioDeviceConfig, DetectionConfig, ExcitationConfig, InspectionPosition, PipeGeometry
 from antraphon.detection import analyze_scan
 from antraphon.diagnostics import build_ai_measurement_packet, run_multimodal_diagnostics
 from antraphon.dsp import crop_around_direct, deconvolve_sweep, process_sweep_segments
@@ -322,6 +322,16 @@ def _build_phone_html() -> str:
         <input id="ampDbfs" type="number" step="1" value="-10" min="-24" max="-4" />
       </div>
     </div>
+    <div class="row">
+      <div>
+        <label for="inspectionId">Inspection ID (optional)</label>
+        <input id="inspectionId" type="text" maxlength="80" placeholder="Same ID for both pipe ends" />
+      </div>
+      <div>
+        <label for="pipeEnd">Pipe End (A or B)</label>
+        <input id="pipeEnd" type="text" maxlength="1" />
+      </div>
+    </div>
     <button id="btnCap" class="subtle" onclick="runCapture('calibrate-cap')" disabled>Attach Far-End Rigid Cap Anchor (recommended)</button>
     <button id="btnPing" class="subtle" onclick="playTestTone()">Play 1s Speaker Check Tone</button>
   </details>
@@ -500,6 +510,16 @@ async function runCapture(action) {{
       repetitions: repsVal,
       amp_dbfs: document.getElementById('ampDbfs').value,
     }});
+
+    if (action === 'scan') {{
+      const inspectionId = document.getElementById('inspectionId').value.trim();
+      const pipeEnd = document.getElementById('pipeEnd').value.trim().toUpperCase();
+      if ((inspectionId || pipeEnd) && (!inspectionId || (pipeEnd !== 'A' && pipeEnd !== 'B'))) {{
+        throw new Error('Enter an inspection ID and pipe end A or B to label this scan.');
+      }}
+      params.set('inspection_id', inspectionId);
+      params.set('pipe_end', pipeEnd);
+    }}
 
     setStatus('busy', 'Fetching sweep waveform at ' + fs + ' Hz...');
     const schedResp = await apiFetch('/api/schedule?' + params.toString());
@@ -943,6 +963,7 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
                 return
 
             if route == "/api/scan":
+                inspection = InspectionPosition.parse(qs.get("inspection_id", ""), qs.get("pipe_end", ""))
                 with _BRIDGE_WORK_LOCK:
                     session = load_active_calibration(self.runs_dir)
                     ok, reasons = validate_calibration_compatibility(
@@ -982,7 +1003,7 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
                         h_base=session.h_base,
                         baseline_mad=session.baseline_mad,
                         geometry=geometry,
-                        excitation=session.excitation,
+                        excitation=exc,
                         det_cfg=scan_det_cfg,
                         calibration_valid=session.valid,
                         t_cap_s=(
@@ -998,10 +1019,11 @@ class PhoneBridgeHandler(BaseHTTPRequestHandler):
                         raw_is_silent=is_silent,
                         extra_warnings=band_advisory(session.excitation, geometry),
                         baseline_temperature_c=session.geometry.temperature_c,
+                        inspection=inspection,
                     )
                     scan_dir = self.runs_dir / "scans" / scan_id
-                    plots = generate_all_scan_plots(result, geometry, session.excitation, scan_dir)
-                    packet = build_ai_measurement_packet(result, geometry, session.excitation)
+                    plots = generate_all_scan_plots(result, geometry, exc, scan_dir)
+                    packet = build_ai_measurement_packet(result, geometry, exc)
                     report = run_multimodal_diagnostics(
                         packet=packet,
                         image_paths=[plots["diagnostic_sheet"]],

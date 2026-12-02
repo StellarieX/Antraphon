@@ -1,6 +1,6 @@
 # ANTRAPHON Empirical Hardware Benchmarks
 
-This document records the complete empirical hardware validation ledger for **ANTRAPHON** replayed deterministically against the current DSP engine (`51/51` automated tests passing).
+This document records 18 hardware runs and their recorded replay results from the original iPhone bench campaign. Reproducing those rows requires the original audio and calibration snapshots.
 
 <p align="center">
   <picture>
@@ -42,13 +42,13 @@ All 18 hardware runs below were collected on a physical dry PVC pipe using a com
 | **Far-End Exit-Zone Advisory** | **3 / 3 flagged `anomaly_suspected`** | `CHECK FAR END`: `36.8%` & `41.0%` far-end attenuation + `10.1 σ` exit-zone change |
 | **Fault & Coupling Rejection** | **3 / 3 returned `inconclusive`** | Shifted fixture (`0/5` sweeps), standing-wave ring (`11.28 dB`), and Sweep-0 tap transient (`4/5` agreement) |
 | **Peak Direct-Path Cancellation** | **41.27 dB** | Sub-sample fractional-delay alignment (`155727Z_7731eb`) |
-| **Automated Software Test Suite** | **51 / 51 passing** | Deterministic `pytest` coverage across DSP, fusion, TLS pairing, temperature resampling, storage, and UI builders |
+| **Automated Software Test Suite** | `python -m pytest -q` | Synthetic DSP, bridge, replay, fusion, and console regression checks |
 
 ---
 
 ## 3. Complete 18-Run Empirical Benchmark Ledger
 
-Every row below was verified by replaying the archived `raw.wav` + `scan_metadata.json` + `baseline_snapshot.npz` directly through `antraphon.storage.replay_saved_scan`.
+During the original campaign, each row was checked by replaying the archived `raw.wav` + `scan_metadata.json` + `baseline_snapshot.npz` directly through `antraphon.storage.replay_saved_scan`.
 
 > **Column definitions:**
 > - **Sweep Spread (`max−min`)**: full peak-position range across individual aligned sweeps (`repeatability_spread_cm`); measures sweep-to-sweep **repeatability**, not independently ruler-verified localization accuracy.
@@ -117,10 +117,10 @@ Objects sitting within the open-termination margin (`~43–50 cm`) perturb or at
 
 ## 5. Reproducing Verification Locally
 
-Raw audio recordings (`*.wav`, `*.npz`) are intentionally kept out of Git via `.gitignore`. To verify the deterministic DSP pipeline, synthetic benchmarks, or replay your own captured scans locally:
+The raw recordings and baseline snapshots are kept outside Git. To reproduce a ledger row, obtain its bundle, extract it into a clean directory, and compare the replay verdict, available location, and sweep counts against the ledger. Record the exact code revision used for the comparison. Use the following commands for synthetic coverage or locally captured scans:
 
 ```bash
-# Run all 51 deterministic unit & integration tests (no audio hardware required)
+# Run deterministic unit & integration tests (no audio hardware required)
 python -m pytest -q
 
 # Run a deterministic synthetic obstruction benchmark with reverberations

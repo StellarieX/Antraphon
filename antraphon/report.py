@@ -108,7 +108,7 @@ def generate_inspection_report_html(
 
     generated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     shadow_str = f"{shadowing * 100:.0f}%" if isinstance(shadowing, (int, float)) else "—"
-    spread_str = f"&plusmn;{spread_cm / 2.0:.1f} cm" if isinstance(spread_cm, (int, float)) else "—"
+    spread_str = f"{spread_cm:.1f} cm" if isinstance(spread_cm, (int, float)) else "—"
     band_str = (
         f"{band[0] / 1000:.1f}&ndash;{band[1] / 1000:.1f} kHz"
         if (isinstance(band, (list, tuple)) and len(band) >= 2 and band[0] is not None and band[1] is not None)
@@ -272,6 +272,8 @@ def generate_inspection_report_html(
       <div><strong>Generated:</strong> {generated_utc}</div>
       <div><strong>Calibration:</strong> {_esc(calibration_id or 'Archived')}</div>
       <div><strong>Mode:</strong> {_esc(str(packet.get('mode', '')).upper())}</div>
+      <div><strong>Capture source:</strong> {_esc(str(packet.get('source_mode') or packet.get('mode', '')).upper())}</div>
+      <div><strong>Capture ID:</strong> {_esc(packet.get('capture_id') or packet.get('scan_id'))}</div>
     </div>
   </div>
 

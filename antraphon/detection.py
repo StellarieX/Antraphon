@@ -12,6 +12,7 @@ from scipy import signal
 from antraphon.config import (
     DetectionConfig,
     ExcitationConfig,
+    InspectionPosition,
     PipeGeometry,
     speed_of_sound_m_s,
 )
@@ -48,6 +49,27 @@ class CandidatePeak:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class ScanCapture:
+    """Acquisition details that remain fixed when an archive is replayed."""
+
+    capture_id: str
+    source_mode: str
+    excitation: ExcitationConfig
+    baseline_temperature_c: float | None = None
+    detection: DetectionConfig | None = None
+    stream_flags: tuple[str, ...] = ()
+    inspection: InspectionPosition | None = None
+
+    def identity_dict(self) -> dict[str, Any]:
+        return {
+            "capture_id": self.capture_id,
+            "source_mode": self.source_mode,
+            "inspection_id": self.inspection.inspection_id if self.inspection else None,
+            "pipe_end": self.inspection.pipe_end if self.inspection else None,
+        }
+
+
 @dataclass
 class ScanAnalysisResult:
     """Complete deterministic DSP scan output."""
@@ -79,14 +101,20 @@ class ScanAnalysisResult:
     validated_fault_classes: list[str] = field(default_factory=list)
     occlusion_severity: str | None = None
     far_end_shadowing_ratio: float | None = None
+    capture: ScanCapture | None = None
 
     def to_summary_dict(
         self, geometry: PipeGeometry, excitation: ExcitationConfig
     ) -> dict[str, Any]:
         """Return compact JSON-serializable measurement packet (no raw arrays, no ground truth)."""
+        excitation = self.capture.excitation if self.capture else excitation
         return {
             "scan_id": self.scan_id,
             "mode": self.mode,
+            **(self.capture.identity_dict() if self.capture else {
+                "capture_id": self.scan_id, "source_mode": self.mode,
+                "inspection_id": None, "pipe_end": None,
+            }),
             "pipe": {
                 "length_cm": round(geometry.length_cm, 3),
                 "inner_diameter_mm": round(geometry.inner_diameter_mm, 3),
@@ -358,8 +386,12 @@ def analyze_scan(
     stream_flags: list[str] | None = None,
     extra_warnings: list[str] | None = None,
     baseline_temperature_c: float | None = None,
+    inspection: InspectionPosition | None = None,
 ) -> ScanAnalysisResult:
     """Run full differential reflectometry, quality gates, peak detection, and STFT mapping."""
+    capture = ScanCapture(
+        scan_id, mode, excitation, baseline_temperature_c, det_cfg, tuple(stream_flags or ()), inspection
+    )
     c = geometry.sound_speed_m_s
     fs = excitation.sample_rate_hz
     time_s = scan_agg.time_s
@@ -555,6 +587,7 @@ def analyze_scan(
             quality_metrics=quality_metrics,
             warnings=warnings,
             validated_fault_classes=list(det_cfg.validated_fault_classes),
+            capture=capture,
         )
 
     # Peak detection on differential envelope across [0, L + far_end_margin]
@@ -743,6 +776,7 @@ def analyze_scan(
             quality_metrics=quality_metrics,
             warnings=warnings,
             validated_fault_classes=list(det_cfg.validated_fault_classes),
+            capture=capture,
             occlusion_severity=occlusion_label,
             far_end_shadowing_ratio=far_shadowing,
         )
@@ -779,6 +813,7 @@ def analyze_scan(
             quality_metrics=quality_metrics,
             warnings=warnings,
             validated_fault_classes=list(det_cfg.validated_fault_classes),
+            capture=capture,
         )
 
     # Always measure far-end shadowing on valid scans so far-end obstructions are never silently labeled Clear
@@ -862,6 +897,7 @@ def analyze_scan(
         quality_metrics=quality_metrics,
         warnings=warnings,
         validated_fault_classes=list(det_cfg.validated_fault_classes),
+        capture=capture,
         occlusion_severity=occlusion_note,
         far_end_shadowing_ratio=far_shadowing,
     )
@@ -937,6 +973,20 @@ def fuse_bidirectional_scans(
     if len(dist_a) == 0 or len(dist_b) == 0 or len(dist_a) != len(env_a) or len(dist_b) != len(env_b):
         raise ValueError("Cannot fuse scans with empty or mismatched reflectogram curves.")
 
+    if not scan_a.get("capture_id") or not scan_b.get("capture_id") or scan_a["capture_id"] == scan_b["capture_id"]:
+        raise ValueError("Fusion requires two independently acquired scans.")
+    if not scan_a.get("inspection_id") or scan_a["inspection_id"] != scan_b.get("inspection_id"):
+        raise ValueError("Fusion requires both scans to share the same inspection ID.")
+    if scan_a.get("pipe_end") != "A" or scan_b.get("pipe_end") != "B":
+        raise ValueError("Fusion requires a labeled End A scan and a labeled End B scan.")
+    diameter_a = float(scan_a["inner_diameter_mm"])
+    diameter_b = float(scan_b["inner_diameter_mm"])
+    if not (math.isfinite(diameter_a) and math.isfinite(diameter_b) and diameter_a > 0
+            and diameter_b > 0 and abs(diameter_a - diameter_b) <= 1e-3):
+        raise ValueError("Fusion requires matching pipe inner diameters.")
+    if scan_a.get("source_mode") != scan_b.get("source_mode"):
+        raise ValueError("Fusion requires scans from the same acquisition mode.")
+
     order_a = np.argsort(dist_a)
     norm_a = np.interp(x_grid, dist_a[order_a], (env_a / thr_a)[order_a], left=0.0, right=0.0)
     x_b_in_a = length_cm - dist_b
@@ -949,6 +999,9 @@ def fuse_bidirectional_scans(
         if status_b != "inconclusive"
         else np.zeros_like(x_grid, dtype=bool)
     )
+
+    valid_a &= (x_grid >= dist_a.min()) & (x_grid <= dist_a.max())
+    valid_b &= (x_grid >= x_b_in_a.min()) & (x_grid <= x_b_in_a.max())
 
     fused_norm = np.full_like(x_grid, np.nan, dtype=np.float64)
     both = valid_a & valid_b
@@ -1017,7 +1070,7 @@ def fuse_bidirectional_scans(
         fused_locs = [chosen]
         verdict = "single_end_confirmed"
         if loc_a is not None:
-            if shadow_b is not None and shadow_b >= 0.20:
+            if status_b != "inconclusive" and shadow_b is not None and shadow_b >= 0.20:
                 extra = f" (corroborated by {int(round(shadow_b * 100))}% far-end shadowing from End B)"
             elif status_b == "inconclusive":
                 extra = " (End B was inconclusive; repeat End B scan to cross-verify)"
@@ -1025,7 +1078,7 @@ def fuse_bidirectional_scans(
                 extra = ""
             summary = f"Confirmed from End A at {chosen:.1f} cm{extra}."
         else:
-            if shadow_a is not None and shadow_a >= 0.20:
+            if status_a != "inconclusive" and shadow_a is not None and shadow_a >= 0.20:
                 extra = f" (corroborated by {int(round(shadow_a * 100))}% far-end shadowing from End A)"
             elif status_a == "inconclusive":
                 extra = " (End A was inconclusive; repeat End A scan to cross-verify)"
@@ -1056,7 +1109,7 @@ def fuse_bidirectional_scans(
     else:
         verdict = "clear_both_ends"
         summary = (
-            f"Both End A and End B scans are clear across the full pipe "
+            f"No detectable internal anomaly in the measured regions from either end "
             f"({dual_cov:.0f}% direct internal coverage, {overlap_cov:.0f}% dual-angle overlap)."
         )
 

@@ -20,6 +20,7 @@ from antraphon.config import (
     DetectionConfig,
     ExcitationConfig,
     PipeGeometry,
+    speed_of_sound_m_s,
 )
 from antraphon.dsp import (
     AggregatedResponse,
@@ -311,6 +312,27 @@ def build_open_calibration(
     return session, agg
 
 
+def _cap_timing_tolerance_cm(geometry: PipeGeometry) -> float:
+    # Allow about one bore diameter of fixture/end correction, bounded by pipe length.
+    return max(1.0, min(0.10 * geometry.length_cm, 1.0 + geometry.inner_diameter_mm / 10.0))
+
+
+def validate_saved_cap_timing(session: CalibrationSession, baseline_temperature_c: float | None = None) -> None:
+    """Drop a legacy anchor whose arrival is incompatible with the measured pipe."""
+    if session.cap is None or not session.cap.cap_valid:
+        return
+    geometry = session.geometry
+    sound_speed = (
+        speed_of_sound_m_s(baseline_temperature_c)
+        if baseline_temperature_c is not None else geometry.sound_speed_m_s
+    )
+    arrival_cm = 50.0 * sound_speed * session.cap.t_cap_s
+    error_cm = abs(arrival_cm - geometry.length_cm - geometry.standoff_cm)
+    if not np.isfinite(error_cm) or error_cm > _cap_timing_tolerance_cm(geometry):
+        session.cap.cap_valid = False
+        session.warnings.append("Stored cap anchor is inconsistent with pipe length. Re-acquire the rigid-cap reference.")
+
+
 def attach_cap_calibration(
     open_session: CalibrationSession,
     raw_audio: np.ndarray,
@@ -340,6 +362,10 @@ def attach_cap_calibration(
     assert loaded.h_base is not None and loaded.baseline_mad is not None and loaded.time_s is not None
 
     segments = segment_continuous_recording(selected_mono, schedule)
+    clip_flags = [
+        bool(np.mean(np.abs(seg.samples) >= det_cfg.clip_threshold) > det_cfg.max_clipping_fraction)
+        for seg in segments
+    ]
     agg, _ = process_sweep_segments(
         segments=segments,
         sweep=sweep,
@@ -347,17 +373,19 @@ def attach_cap_calibration(
         ref_ir=loaded.h_base,
         window_post_s=loaded.window_post_s,
         window_pre_s=loaded.window_pre_s,
+        clip_flags=clip_flags,
     )
 
     h_cap_delta = compute_differential(agg.h_median, loaded.h_base)
     env = compute_envelope(h_cap_delta, use_hilbert=det_cfg.use_hilbert_envelope)
     c = loaded.geometry.sound_speed_m_s
     expected_t_cap = 2.0 * (loaded.geometry.length_m + loaded.geometry.standoff_m) / c
-    # Search window around expected two-way far-end arrival allowing fixture offset / end correction
-    search_margin_s = max(0.0025, 0.35 * expected_t_cap)
-    lo_t = max(0.0005, 0.55 * expected_t_cap)
-    hi_t = max(lo_t + 0.0005, expected_t_cap + search_margin_s)
-    mask = (loaded.time_s >= lo_t) & (loaded.time_s <= hi_t)
+    # Validate the dominant post-direct change instead of selecting a sidelobe
+    # inside the expected window when a stronger interior reflector is present.
+    tolerance_cm = _cap_timing_tolerance_cm(loaded.geometry)
+    tolerance_s = 2.0 * tolerance_cm / (100.0 * c)
+    lo_t = max(0.0005, min(det_cfg.direct_window_post_ms / 1000.0, expected_t_cap - tolerance_s))
+    mask = (loaded.time_s >= lo_t) & (loaded.time_s <= expected_t_cap + max(0.0025, 0.35 * expected_t_cap))
 
     warnings: list[str] = []
     if agg.drift.warning:
@@ -385,14 +413,17 @@ def attach_cap_calibration(
         noise_sig = 1e-6
 
     cap_snr_sigma = cap_env_peak / noise_sig
+    timing_error_cm = 50.0 * c * abs(t_cap_s - expected_t_cap)
     cap_valid = (
         cap_snr_sigma >= det_cfg.threshold_noise_sigma
         and agg.median_cancellation_db >= det_cfg.min_cancellation_db
+        and timing_error_cm <= tolerance_cm
     )
     if not cap_valid:
         warnings.append(
-            f"Far-end cap response too weak or unstable (SNR={cap_snr_sigma:.1f} sigma, "
-            f"cancel={agg.median_cancellation_db:.1f} dB); cap anchor NOT activated."
+            f"Cap response failed validation (SNR={cap_snr_sigma:.1f} sigma, "
+            f"cancel={agg.median_cancellation_db:.1f} dB, "
+            f"arrival error={timing_error_cm:.1f} cm, allowed={tolerance_cm:.1f} cm)."
         )
 
     cap_id = f"cap_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:6]}"
@@ -478,6 +509,7 @@ def load_active_calibration(runs_dir: Path) -> CalibrationSession:
         raise ValueError(
             f"Active calibration {session.calibration_id} is marked invalid: {session.warnings}"
         )
+    validate_saved_cap_timing(session)
     return load_calibration_arrays(session, runs_dir)
 
 
