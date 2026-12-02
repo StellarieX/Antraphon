@@ -729,6 +729,8 @@ def test_bidirectional_fusion_cross_verifies_and_recovers_far_end() -> None:
         "estimated_location_cm": 28.4, "dsp_status": "anomaly_detected",
         "far_end_shadowing_ratio": 0.2, "nominal_resolution_cm": 4.5,
     }
+    scan_a.update(inspection_id="bench", capture_id="a", pipe_end="A", source_mode="synthetic", inner_diameter_mm=25.0)
+    scan_b.update(inspection_id="bench", capture_id="b", pipe_end="B", source_mode="synthetic", inner_diameter_mm=25.0)
     fused = fuse_bidirectional_scans(scan_a, scan_b)
     assert fused.fusion_verdict == "cross_verified_single"
     assert fused.agreement_delta_cm is not None and fused.agreement_delta_cm < 1.0

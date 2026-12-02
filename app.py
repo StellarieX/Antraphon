@@ -21,7 +21,7 @@ from antraphon.audio import (
     play_and_record,
     recommend_default_devices,
     run_two_level_selftest,
-    select_stable_input_channel,
+    select_calibration_channel,
 )
 from antraphon.calibration import (
     CalibrationSession,
@@ -30,11 +30,10 @@ from antraphon.calibration import (
     load_active_calibration,
     validate_calibration_compatibility,
 )
-from antraphon.config import DetectionConfig, ExcitationConfig, PipeGeometry
+from antraphon.config import DetectionConfig, ExcitationConfig, InspectionPosition, PipeGeometry
 from antraphon.detection import ScanAnalysisResult, analyze_scan, fuse_bidirectional_scans
 from antraphon.diagnostics import (
     build_ai_measurement_packet,
-    get_ai_runtime_status,
     run_multimodal_diagnostics,
 )
 from antraphon.dsp import process_sweep_segments
@@ -57,6 +56,7 @@ from antraphon.storage import (
     append_verification_trial,
     create_scan_id,
     export_scan_bundle_zip,
+    load_scan_capture,
     load_scan_curves,
     load_verification_log,
     replay_saved_scan,
@@ -167,6 +167,7 @@ def _load_archived_scan_into_state(scan_dir: Path) -> bool:
         validated_fault_classes=list(summary.get("validated_fault_classes", [])),
         occlusion_severity=summary.get("occlusion_severity") or qm.get("occlusion_severity"),
         far_end_shadowing_ratio=summary.get("far_end_shadowing_ratio"),
+        capture=load_scan_capture(raw, session, scan_dir.name),
     )
 
     plot_names = {
@@ -239,7 +240,7 @@ def _render_iphone_companion_panel() -> None:
             st.caption(
                 "1. Use the current QR code and a trusted HTTPS certificate in Safari.  \n"
                 "2. Hold the iPhone speaker & mic next to the open 25 mm pipe end and tap **Calibrate** -> **Scan**.  \n"
-                "3. Results mirror automatically onto this MacBook screen."
+                "3. Results mirror automatically into the desktop console."
             )
             c1, c2 = st.columns([1.4, 1.0], vertical_alignment="center")
             with c1:
@@ -558,6 +559,81 @@ def _render_masthead(
     )
 
 
+def _render_fusion() -> None:
+    scans_root = RUNS_DIR / "scans"
+    items: dict[Path, dict[str, Any]] = {}
+    if scans_root.is_dir():
+        for path in sorted(scans_root.iterdir(), reverse=True):
+            if not (path / "curves.npz").is_file():
+                continue
+            try:
+                packet = json.loads((path / "ai_packet.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if packet.get("source_mode") == "live" and packet.get("inspection_id") and packet.get("pipe_end") in ("A", "B"):
+                items[path] = packet
+
+    ends_a = [path for path, packet in items.items() if packet["pipe_end"] == "A"]
+    if not ends_a:
+        st.caption("Capture both ends with the same inspection ID to compute Dual-End Acoustic Fusion.")
+        return
+    col_a, col_b = st.columns(2)
+    with col_a:
+        dir_a = st.selectbox(
+            "End A Scan", ends_a, index=None,
+            format_func=lambda path: f"{items[path]['inspection_id']} · {path.name}", key="fusion_dir_a",
+        )
+    if dir_a is None:
+        return
+    inspection_id = items[dir_a]["inspection_id"]
+    ends_b = [
+        path for path, packet in items.items()
+        if packet["pipe_end"] == "B" and packet["inspection_id"] == inspection_id
+        and packet["capture_id"] != items[dir_a]["capture_id"]
+    ]
+    if not ends_b:
+        st.caption("Capture End B with the same inspection ID.")
+        return
+    with col_b:
+        dir_b = st.selectbox("End B Scan", ends_b, index=None, format_func=lambda path: path.name, key="fusion_dir_b")
+    if dir_b is None:
+        return
+
+    def load_item(path: Path) -> dict[str, Any]:
+        curves = load_scan_curves(path)
+        if curves is None:
+            raise ValueError(f"Missing curves for scan {path.name}.")
+        packet = items[path]
+        length = float(packet["pipe"]["length_cm"])
+        resolution = float(packet["nominal_resolution_cm"])
+        far_end_start = curves["far_end_start_cm"]
+        return {
+            **curves,
+            **{key: packet.get(key) for key in (
+                "capture_id", "source_mode", "inspection_id", "pipe_end", "estimated_location_cm",
+                "dsp_status", "occlusion_severity", "far_end_shadowing_ratio",
+            )},
+            "length_cm": length,
+            "inner_diameter_mm": packet["pipe"]["inner_diameter_mm"],
+            "nominal_resolution_cm": resolution,
+            "far_end_start_cm": far_end_start if far_end_start is not None else length - max(6.0, 1.5 * resolution),
+        }
+
+    try:
+        fusion = fuse_bidirectional_scans(load_item(dir_a), load_item(dir_b))
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Fused Location(s)", ", ".join(f"{x:.1f} cm" for x in fusion.fused_locations_cm) or "—")
+        delta = fusion.agreement_delta_cm
+        m2.metric("Cross-Check Δ", f"{delta:.1f} cm" if delta is not None else "—")
+        m3.metric("Direct Coverage", f"{fusion.dual_end_direct_coverage_pct:.0f}%")
+        m4.metric("Dual-Angle Overlap", f"{fusion.cross_verified_overlap_pct:.0f}%")
+        st.info(fusion.summary)
+        figure = build_bidirectional_fusion_plot(fusion, label_a=f"End A ({dir_a.name[-6:]})", label_b=f"End B ({dir_b.name[-6:]})")
+        st.plotly_chart(figure, width="stretch", config={"displayModeBar": False})
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        st.warning(f"Cannot fuse selected scans: {exc}")
+
+
 def _render_results() -> None:
     result: ScanAnalysisResult | None = st.session_state.get("last_result")
     session: CalibrationSession | None = st.session_state.get("last_session")
@@ -604,8 +680,9 @@ def _render_results() -> None:
         title = "Inconclusive Measurement"
         value_txt = "RETRY"
 
+    mode_label = "SYNTHETIC REPLAY" if result.mode == "replay" and result.capture and result.capture.source_mode == "synthetic" else result.mode.upper()
     safe_kicker = html.escape(
-        f"{result.mode.upper()} · {result.scan_id} · {result.range_origin_mode.replace('_', ' ')}"
+        f"{mode_label} · {result.scan_id} · {result.range_origin_mode.replace('_', ' ')}"
     )
     safe_title = html.escape(title)
     safe_val = html.escape(value_txt)
@@ -624,7 +701,7 @@ def _render_results() -> None:
 
     occ_str = result.occlusion_severity or ("Clear" if result.dsp_status == "no_detectable_anomaly" else "—")
     spread_str = (
-        f"±{result.repeatability_spread_cm / 2.0:.1f} cm"
+        f"{result.repeatability_spread_cm:.1f} cm"
         if result.repeatability_spread_cm is not None
         else "—"
     )
@@ -711,94 +788,7 @@ def _render_results() -> None:
             else:
                 st.caption("Composite diagnostic sheet unavailable for this scan.")
         with v_tabs[2]:
-            st.caption(
-                "Fuse a scan taken from **End A (0 → L)** with an opposite-end scan from **End B (flipped to L − x)** "
-                "to extend coverage across near/far exclusion margins, cross-verify mid-pipe distance, or resolve two obstructions."
-            )
-            scans_root = RUNS_DIR / "scans"
-            fusable = (
-                sorted(
-                    [
-                        p
-                        for p in scans_root.iterdir()
-                        if p.is_dir() and (p / "curves.npz").is_file() and (p / "ai_packet.json").is_file()
-                    ],
-                    reverse=True,
-                )
-                if scans_root.is_dir()
-                else []
-            )
-            if len(fusable) >= 2:
-                fc1, fc2 = st.columns(2)
-                with fc1:
-                    dir_a = st.selectbox(
-                        "End A Scan (0 → L)",
-                        fusable,
-                        index=min(1, len(fusable) - 1),
-                        format_func=lambda p: p.name,
-                        key="fusion_dir_a",
-                    )
-                with fc2:
-                    dir_b = st.selectbox(
-                        "End B Scan (Opposite End, flipped L − x)",
-                        fusable,
-                        index=0,
-                        format_func=lambda p: p.name,
-                        key="fusion_dir_b",
-                    )
-                if dir_a is not None and dir_b is not None:
-                    try:
-                        def _load_fusion_item(d_path: Path) -> dict[str, Any]:
-                            cv = load_scan_curves(d_path)
-                            pkt = json.loads((d_path / "ai_packet.json").read_text(encoding="utf-8"))
-                            assert cv is not None
-                            length_val = float(pkt["pipe"]["length_cm"])
-                            res_cm = float(pkt.get("nominal_resolution_cm", 4.5))
-                            near_ex = float(cv.get("near_end_exclusion_cm", 9.0))
-                            far_st = (
-                                float(cv["far_end_start_cm"])
-                                if cv.get("far_end_start_cm") is not None
-                                else (length_val - max(6.0, 1.5 * res_cm))
-                            )
-                            return {
-                                "distance_cm": cv["distance_cm"],
-                                "h_delta_envelope": cv["h_delta_envelope"],
-                                "detection_threshold": float(cv["detection_threshold"]),
-                                "near_end_exclusion_cm": near_ex,
-                                "far_end_start_cm": far_st,
-                                "length_cm": length_val,
-                                "estimated_location_cm": pkt.get("estimated_location_cm"),
-                                "dsp_status": pkt.get("dsp_status", "inconclusive"),
-                                "occlusion_severity": pkt.get("occlusion_severity"),
-                                "far_end_shadowing_ratio": pkt.get("far_end_shadowing_ratio"),
-                                "nominal_resolution_cm": res_cm,
-                            }
-
-                        fusion = fuse_bidirectional_scans(_load_fusion_item(dir_a), _load_fusion_item(dir_b))
-                        m1, m2, m3, m4 = st.columns(4)
-                        loc_disp = (
-                            ", ".join(f"{x:.1f} cm" for x in fusion.fused_locations_cm)
-                            if fusion.fused_locations_cm
-                            else "None"
-                        )
-                        m1.metric("Fused Location(s)", loc_disp)
-                        m2.metric(
-                            "Cross-Check Δ",
-                            f"{fusion.agreement_delta_cm:.1f} cm" if fusion.agreement_delta_cm is not None else "—",
-                        )
-                        m3.metric("Direct Coverage", f"{fusion.dual_end_direct_coverage_pct:.0f}%")
-                        m4.metric("Dual-Angle Overlap", f"{fusion.cross_verified_overlap_pct:.0f}%")
-                        st.info(fusion.summary)
-                        fusion_fig = build_bidirectional_fusion_plot(
-                            fusion,
-                            label_a=f"End A ({dir_a.name[-6:]})",
-                            label_b=f"End B flipped ({dir_b.name[-6:]})",
-                        )
-                        st.plotly_chart(fusion_fig, width="stretch", config={"displayModeBar": False})
-                    except Exception as exc:
-                        st.warning(f"Cannot fuse selected scans: {exc}")
-            else:
-                st.caption("Run scans from End A and End B (at least two saved scans) to compute Dual-End Acoustic Fusion.")
+            _render_fusion()
         with v_tabs[3]:
             scans_root = RUNS_DIR / "scans"
             comparable = (
@@ -863,51 +853,56 @@ def _render_results() -> None:
                 for w in result.warnings:
                     st.write(f"- {w}")
 
-    # Blind Verification Scorecard (measure & log live physical accuracy)
-    with st.expander("Blind Verification Scorecard (Log Ground-Truth Distance)", expanded=False):
-        st.caption(
-            "Lock the scan prediction above first, then measure the actual obstruction distance "
-            "with a ruler and record it below to track real-world MAE and false-positive rate."
-        )
-        vc1, vc2, vc3, vc4 = st.columns([1.1, 1.0, 1.5, 1.0], vertical_alignment="bottom")
-        with vc1:
-            is_empty_ground_truth = st.checkbox("Pipe was empty", value=False, key="ver_empty_gt")
-        with vc2:
-            actual_cm = st.number_input(
-                "Measured Distance (cm)",
-                min_value=0.0,
-                max_value=float(session.geometry.length_cm),
-                value=min(25.0, float(session.geometry.length_cm)),
-                step=0.5,
-                disabled=is_empty_ground_truth,
-                key="ver_actual_cm",
-            )
-        with vc3:
-            ver_note = st.text_input("Trial Note", value="", placeholder="e.g. Solid plug / Partial card", key="ver_note")
-        with vc4:
-            if st.button("Record Trial", width="stretch", key="ver_record_btn"):
-                append_verification_trial(
-                    runs_dir=RUNS_DIR,
-                    scan_id=result.scan_id,
-                    dsp_status=result.dsp_status,
-                    predicted_cm=result.estimated_location_cm,
-                    actual_cm=None if is_empty_ground_truth else float(actual_cm),
-                    occlusion_severity=result.occlusion_severity,
-                    note=ver_note,
+    with st.expander("Field Verification Scorecard"):
+        capture = result.capture
+        if capture is not None and capture.source_mode == "live":
+            st.caption("Record an independently measured front-face distance after the scan prediction is saved.")
+            with st.form(f"verification_{capture.capture_id}"):
+                is_empty = st.checkbox("Pipe was empty")
+                actual_cm = st.number_input(
+                    "Measured Distance (cm)", min_value=0.0,
+                    max_value=float(session.geometry.length_cm), value=None, step=0.5,
                 )
-                st.success("Trial recorded to verification scorecard.")
+                note = st.text_input("Trial Note")
+                submitted = st.form_submit_button("Record Trial", width="stretch")
+            if submitted:
+                if not is_empty and actual_cm is None:
+                    st.error("Enter the measured distance or mark the pipe empty.")
+                else:
+                    append_verification_trial(
+                        runs_dir=RUNS_DIR, scan_id=result.scan_id, dsp_status=result.dsp_status,
+                        predicted_cm=result.estimated_location_cm, actual_cm=None if is_empty else actual_cm,
+                        occlusion_severity=result.occlusion_severity, note=note, capture=capture,
+                    )
+                    st.success("Field trial recorded.")
+        else:
+            st.caption("Recording ground truth requires a physical capture.")
 
-        trials = load_verification_log(RUNS_DIR)
+        log = load_verification_log(RUNS_DIR)
+        trials = [trial for trial in log if trial.get("source_mode") == "live"]
         if trials:
             errors = [t["abs_error_cm"] for t in trials if t.get("abs_error_cm") is not None]
-            empty_trials = [t for t in trials if t.get("actual_cm") is None]
-            empty_fps = sum(1 for t in empty_trials if t.get("dsp_status") == "anomaly_detected")
+            empty = [t for t in trials if t["actual_cm"] is None]
+            obstructed = [t for t in trials if t["actual_cm"] is not None]
+            empty_decisive = [t for t in empty if t["dsp_status"] in ("anomaly_detected", "no_detectable_anomaly")]
+            obstructed_decisive = [t for t in obstructed if t["dsp_status"] in ("anomaly_detected", "no_detectable_anomaly")]
+            false_positives = sum(t["dsp_status"] == "anomaly_detected" for t in empty_decisive)
+            misses = sum(t["dsp_status"] == "no_detectable_anomaly" for t in obstructed_decisive)
+            inconclusive = sum(t["dsp_status"] == "inconclusive" for t in trials)
+            suspected = sum(t["dsp_status"] == "anomaly_suspected" for t in trials)
             s1, s2, s3, s4 = st.columns(4)
-            s1.metric("Logged Trials", str(len(trials)))
-            s2.metric("Median Abs Error", f"{float(np.median(errors)):.1f} cm" if errors else "—")
-            s3.metric("Worst Error", f"{float(np.max(errors)):.1f} cm" if errors else "—")
-            s4.metric("Empty False Positives", f"{empty_fps}/{len(empty_trials)}" if empty_trials else "—")
+            s1.metric("Physical Trials", str(len(trials)))
+            s2.metric("Localization MAE", f"{np.mean(errors):.1f} cm" if errors else "—")
+            s3.metric("False Positives", f"{false_positives}/{len(empty_decisive)}" if empty_decisive else "—")
+            s4.metric("Misses", f"{misses}/{len(obstructed_decisive)}" if obstructed_decisive else "—")
+            st.caption(
+                f"Unresolved outcomes: {inconclusive} inconclusive, {suspected} boundary advisories. "
+                f"Localization MAE uses {len(errors)} trials with a location and ground truth."
+            )
             st.dataframe(trials, width="stretch", hide_index=True)
+        if len(log) > len(trials):
+            st.caption("Older entries without field provenance")
+            st.dataframe([t for t in log if t.get("source_mode") != "live"], width="stretch", hide_index=True)
 
     # Diagnostic Summary & Out-of-Pipeline Export
     st.markdown('<div class="ap-section-label">Summary & Export</div>', unsafe_allow_html=True)
@@ -985,6 +980,69 @@ def _render_results() -> None:
             st.code(FRONTIER_AI_PROMPT.strip(), language="text")
 
 
+def _render_flash_notice() -> None:
+    flash = st.session_state.pop("flash_notice", None)
+    if flash:
+        flash_level, flash_msg = flash
+        if flash_level == "error":
+            st.error(flash_msg)
+        elif flash_level == "warning":
+            st.warning(flash_msg)
+        elif flash_level == "success":
+            st.success(flash_msg)
+        else:
+            st.info(flash_msg)
+
+
+def _render_replay_tools() -> None:
+    scans_root = RUNS_DIR / "scans"
+    saved_scans = (
+        sorted(
+            [p for p in scans_root.iterdir() if p.is_dir() and (p / "scan_metadata.json").is_file()],
+            reverse=True,
+        )
+        if scans_root.is_dir()
+        else []
+    )
+    if not saved_scans:
+        return
+    with st.expander("Recorded Scans"):
+        r1, r2 = st.columns([3, 1], vertical_alignment="bottom")
+        with r1:
+            pick = st.selectbox("Replay Recorded Scan", saved_scans, format_func=lambda p: p.name)
+        with r2:
+            if st.button("Replay", width="stretch"):
+                try:
+                    result, session, raw_audio = replay_saved_scan(pick, runs_dir=RUNS_DIR)
+                    assert result.capture is not None
+                    out_dir = RUNS_DIR / "scans" / result.scan_id
+                    plots = generate_all_scan_plots(result, session.geometry, result.capture.excitation, out_dir)
+                    save_scan_artifacts(
+                        RUNS_DIR,
+                        result,
+                        session,
+                        raw_audio,
+                        plot_paths=plots,
+                        update_latest=False,
+                    )
+                    st.session_state["last_result"] = result
+                    st.session_state["last_session"] = session
+                    st.session_state["last_plots"] = plots
+                    st.session_state["last_scan_dir"] = out_dir
+                    st.session_state["flash_notice"] = ("success", f"Replayed {result.scan_id}.")
+                except Exception as exc:
+                    st.session_state["flash_notice"] = ("error", f"Replay failed: {exc}")
+                st.rerun()
+
+
+def _render_scan_workbench() -> None:
+    _check_and_sync_latest_scan()
+    _render_iphone_companion_panel()
+    _live_mirror_poller()
+    _render_results()
+    _render_replay_tools()
+
+
 def main() -> None:
     st.set_page_config(
         page_title="ANTRAPHON — Acoustic Pipe Reflectometry",
@@ -998,14 +1056,18 @@ def main() -> None:
         devices = list_audio_devices()
     except Exception as exc:
         _render_masthead(None, None)
-        st.error(f"Could not access system audio devices: {exc}")
+        st.warning(f"Native audio unavailable: {exc}")
+        _render_flash_notice()
+        _render_scan_workbench()
         return
 
     inputs = [d for d in devices if d.max_input_channels > 0]
     outputs = [d for d in devices if d.max_output_channels > 0]
     if not inputs or not outputs:
         _render_masthead(None, None)
-        st.error("No usable microphone and speaker detected. Check system audio permissions.")
+        st.warning("Native audio unavailable. Check desktop microphone and speaker permissions.")
+        _render_flash_notice()
+        _render_scan_workbench()
         return
 
     rec_in, rec_out = recommend_default_devices(devices)
@@ -1029,12 +1091,26 @@ def main() -> None:
     method = str(st.session_state.get("adv_method", "ess"))
     prefer_exclusive = bool(st.session_state.get("adv_exclusive", False))
 
+    active_cal, cal_err = _try_load_active_calibration()
+    calibrated_audio = active_cal.audio if active_cal is not None and active_cal.valid else None
+    audio_options = {}
+    if calibrated_audio and (
+        (sel_in_dev.device_id, sel_in_dev.name, sel_out_dev.device_id, sel_out_dev.name)
+        == (calibrated_audio.input_id, calibrated_audio.input_name, calibrated_audio.output_id, calibrated_audio.output_name)
+    ):
+        audio_options = {
+            "preferred_input_channels": calibrated_audio.input_channels,
+            "preferred_output_channels": calibrated_audio.output_channels,
+            "selected_input_channel": calibrated_audio.selected_input_channel,
+            "selected_output_channel": calibrated_audio.selected_output_channel,
+        }
     audio_fallback_note: str | None = None
     try:
         audio_cfg, neg_warnings = negotiate_audio_config(
             input_id=sel_in_dev.device_id,
             output_id=sel_out_dev.device_id,
             prefer_exclusive=prefer_exclusive,
+            **audio_options,
         )
     except Exception as exc:
         # Automatically fall back to recommended local built-in devices if a device (e.g. Continuity iPhone Mic)
@@ -1058,7 +1134,9 @@ def main() -> None:
             )
         except Exception as fallback_exc:
             _render_masthead(None, None)
-            st.error(f"Audio negotiation failed: {exc} (fallback also failed: {fallback_exc})")
+            st.warning(f"Native audio negotiation failed: {exc} (fallback also failed: {fallback_exc})")
+            _render_flash_notice()
+            _render_scan_workbench()
             return
 
     preview_geometry = PipeGeometry(
@@ -1079,7 +1157,6 @@ def main() -> None:
         amplitude_dbfs=amp_dbfs,
     )
 
-    active_cal, cal_err = _try_load_active_calibration()
     is_iphone_mirror = bool(
         active_cal is not None and active_cal.valid and active_cal.audio.host_api_name == "WebAudio-Safari"
     )
@@ -1225,17 +1302,12 @@ def main() -> None:
                 unsafe_allow_html=True,
             )
 
-    flash = st.session_state.pop("flash_notice", None)
-    if flash:
-        flash_level, flash_msg = flash
-        if flash_level == "error":
-            st.error(flash_msg)
-        elif flash_level == "warning":
-            st.warning(flash_msg)
-        elif flash_level == "success":
-            st.success(flash_msg)
-        else:
-            st.info(flash_msg)
+    _render_flash_notice()
+
+    with st.expander("Dual-End Scan Labels"):
+        st.caption("Use the same inspection ID for one pipe in the same condition. Calibrate separately at each end.")
+        inspection_id = st.text_input("Inspection ID", max_chars=80)
+        pipe_end = st.selectbox("Pipe End", ["", "A", "B"], format_func=lambda end: end or "Unlabeled")
 
     # Step 1 handler: Calibrate Empty Pipe
     if cal_clicked:
@@ -1250,19 +1322,13 @@ def main() -> None:
                     output_channels=audio_cfg.output_channels,
                     selected_output_channel=audio_cfg.selected_output_channel,
                 )
-                capture = play_and_record(schedule.playback_2d, audio_cfg)
-                if capture.raw_audio.shape[1] > 1:
-                    best_ch = select_stable_input_channel(capture.raw_audio)
-                    audio_cfg.selected_input_channel = best_ch
-                    mono = capture.raw_audio[:, best_ch].astype(np.float64)
-                else:
-                    mono = capture.selected_mono
+                capture = select_calibration_channel(play_and_record(schedule.playback_2d, audio_cfg))
                 session, _ = build_open_calibration(
                     raw_audio=capture.raw_audio,
-                    selected_mono=mono,
+                    selected_mono=capture.selected_mono,
                     schedule=schedule,
                     sweep=sweep,
-                    audio_cfg=audio_cfg,
+                    audio_cfg=capture.audio_config,
                     geometry=geometry,
                     det_cfg=det_cfg,
                     runs_dir=RUNS_DIR,
@@ -1293,16 +1359,18 @@ def main() -> None:
     if scan_clicked and active_cal is not None:
         st.session_state["scan_in_progress"] = True
         try:
+            inspection = InspectionPosition.parse(inspection_id, pipe_end)
             with st.spinner("Playing sweep and measuring pipe reflections..."):
                 scan_det_cfg = DetectionConfig.for_geometry(geometry)
-                sweep = generate_excitation(active_cal.excitation)
+                scan_exc = replace(active_cal.excitation, repetitions=repetitions, amplitude_dbfs=amp_dbfs)
+                sweep = generate_excitation(scan_exc)
                 schedule = build_playback_schedule(
                     sweep,
-                    repetitions=active_cal.excitation.repetitions,
+                    repetitions=scan_exc.repetitions,
                     output_channels=active_cal.audio.output_channels,
                     selected_output_channel=active_cal.audio.selected_output_channel,
                 )
-                capture = play_and_record(schedule.playback_2d, active_cal.audio)
+                capture = play_and_record(schedule.playback_2d, active_cal.audio, retry_fallback_on_duplex_error=False)
                 segments = segment_continuous_recording(capture.selected_mono, schedule)
                 clip_flags = [
                     bool(
@@ -1329,7 +1397,7 @@ def main() -> None:
                     h_base=active_cal.h_base,
                     baseline_mad=active_cal.baseline_mad,
                     geometry=geometry,
-                    excitation=active_cal.excitation,
+                    excitation=scan_exc,
                     det_cfg=scan_det_cfg,
                     calibration_valid=active_cal.valid,
                     t_cap_s=(
@@ -1346,12 +1414,13 @@ def main() -> None:
                     raw_clipping_fraction=capture.clipping_fraction,
                     raw_is_silent=capture.is_silent,
                     stream_flags=capture.status_flags,
-                    extra_warnings=neg_warnings + band_advisory(active_cal.excitation, geometry),
+                    extra_warnings=neg_warnings + band_advisory(scan_exc, geometry),
                     baseline_temperature_c=active_cal.geometry.temperature_c,
+                    inspection=inspection,
                 )
                 scan_session = replace(active_cal, geometry=geometry)
                 scan_dir = RUNS_DIR / "scans" / scan_id
-                plots = generate_all_scan_plots(result, geometry, scan_session.excitation, scan_dir)
+                plots = generate_all_scan_plots(result, geometry, scan_exc, scan_dir)
                 save_scan_artifacts(
                     RUNS_DIR,
                     result,
@@ -1369,13 +1438,7 @@ def main() -> None:
         finally:
             st.session_state["scan_in_progress"] = False
 
-    # Sync any newly completed iPhone scan before rendering
-    _check_and_sync_latest_scan()
-    _render_iphone_companion_panel()
-    _live_mirror_poller()
-
-    # Results rendered prominently right below
-    _render_results()
+    _render_scan_workbench()
 
     # Tucked-away Settings & Tools Drawer at the bottom
     with st.expander("Instrument Settings & Calibration Tools", expanded=False):
@@ -1427,7 +1490,7 @@ def main() -> None:
                             output_channels=active_cal.audio.output_channels,
                             selected_output_channel=active_cal.audio.selected_output_channel,
                         )
-                        capture = play_and_record(schedule.playback_2d, active_cal.audio)
+                        capture = play_and_record(schedule.playback_2d, active_cal.audio, retry_fallback_on_duplex_error=False)
                         _, cap_data = attach_cap_calibration(
                             open_session=active_cal,
                             raw_audio=capture.raw_audio,
@@ -1469,43 +1532,6 @@ def main() -> None:
         if st.session_state.get("last_selftest") is not None:
             st.json(st.session_state["last_selftest"].to_dict())
 
-        # Replay appears only after live scans exist
-        scans_root = RUNS_DIR / "scans"
-        saved_scans = (
-            sorted(
-                [p for p in scans_root.iterdir() if p.is_dir() and (p / "scan_metadata.json").is_file()],
-                reverse=True,
-            )
-            if scans_root.is_dir()
-            else []
-        )
-        if saved_scans:
-            st.divider()
-            r1, r2 = st.columns([3, 1], vertical_alignment="bottom")
-            with r1:
-                pick = st.selectbox("Replay Recorded Scan", saved_scans, format_func=lambda p: p.name)
-            with r2:
-                if st.button("Replay", width="stretch"):
-                    try:
-                        result, session, raw_audio = replay_saved_scan(pick, runs_dir=RUNS_DIR)
-                        out_dir = RUNS_DIR / "scans" / result.scan_id
-                        plots = generate_all_scan_plots(result, session.geometry, session.excitation, out_dir)
-                        save_scan_artifacts(
-                            RUNS_DIR,
-                            result,
-                            session,
-                            raw_audio,
-                            plot_paths=plots,
-                            update_latest=False,
-                        )
-                        st.session_state["last_result"] = result
-                        st.session_state["last_session"] = session
-                        st.session_state["last_plots"] = plots
-                        st.session_state["last_scan_dir"] = out_dir
-                        st.session_state["flash_notice"] = ("success", f"Replayed {result.scan_id}.")
-                    except Exception as exc:
-                        st.session_state["flash_notice"] = ("error", f"Replay failed: {exc}")
-                    st.rerun()
 
 
 if __name__ == "__main__":

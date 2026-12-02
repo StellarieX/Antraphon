@@ -114,8 +114,13 @@ class ReviewGuardTests(unittest.TestCase):
             "occlusion_severity": "Clear",
             "nominal_resolution_cm": 4.56,
         }
+        clear_scan.update(
+            inspection_id="bench", source_mode="live", inner_diameter_mm=25.0,
+            capture_id="scan_a", pipe_end="A",
+        )
+        scan_b = {**clear_scan, "capture_id": "scan_b", "pipe_end": "B"}
         failed_scan = {**clear_scan, "dsp_status": "inconclusive"}
-        fused_fail = fuse_bidirectional_scans(failed_scan, clear_scan)
+        fused_fail = fuse_bidirectional_scans(failed_scan, scan_b)
         self.assertEqual(fused_fail.fusion_verdict, "inconclusive")
         self.assertIn("End A", fused_fail.summary)
 
@@ -124,12 +129,22 @@ class ReviewGuardTests(unittest.TestCase):
             "dsp_status": "anomaly_suspected",
             "occlusion_severity": "Near-End Echo in Dead Zone (~6.1 cm)",
         }
-        fused_susp = fuse_bidirectional_scans(suspected_scan, clear_scan)
+        fused_susp = fuse_bidirectional_scans(suspected_scan, scan_b)
         self.assertEqual(fused_susp.fusion_verdict, "far_end_advisory")
         self.assertIn("Near-End Echo", fused_susp.summary)
 
-        fused_clear = fuse_bidirectional_scans(clear_scan, clear_scan)
+        fused_clear = fuse_bidirectional_scans(clear_scan, scan_b)
         self.assertEqual(fused_clear.fusion_verdict, "clear_both_ends")
+        self.assertLess(fused_clear.dual_end_direct_coverage_pct, 100.0)
+        self.assertNotIn("full pipe", fused_clear.summary)
+        for invalid_b in (
+            {**scan_b, "capture_id": "scan_a"},
+            {**scan_b, "inspection_id": "other-pipe"},
+            {**scan_b, "pipe_end": "A"},
+            {**scan_b, "inner_diameter_mm": 50.0},
+        ):
+            with self.assertRaises(ValueError):
+                fuse_bidirectional_scans(clear_scan, invalid_b)
 
     def test_temperature_resampling_eliminates_joint_echo_drift_false_alarm(self) -> None:
         geom_base = PipeGeometry(length_cm=300.0, inner_diameter_mm=50.0, temperature_c=20.0)
@@ -195,7 +210,7 @@ class ReviewGuardTests(unittest.TestCase):
             self.assertEqual(len(trials), 1)
             self.assertEqual(trials[0]["scan_id"], "scan_1")
 
-    def test_ai_consistency_guard_rejects_contradictory_and_leak_claims(self) -> None:
+    def test_ai_report_rejects_unstructured_verdicts_and_fault_claims(self) -> None:
         with TemporaryDirectory() as directory:
             img = Path(directory) / "sheet.png"
             img.write_bytes(b"\x89PNG\r\n\x1a\n")
@@ -214,19 +229,20 @@ class ReviewGuardTests(unittest.TestCase):
                 provider_caller=lambda _p, _imgs: contradictory,
             )
             self.assertEqual(rep.source, "offline_deterministic_fallback")
-            self.assertIn("contradicted", (rep.api_error or "").lower())
+            self.assertIn("hypothesis and verification codes", rep.api_error or "")
+            self.assertNotIn("completely clear", rep.summary)
 
-            leak_claim = (
-                '{"summary": "Confirmed leak detected at 20.2 cm.", '
-                '"observations": ["Peak at 20.2 cm"], "possible_explanations": ["Active water leak"], '
-                '"limitations": ["None"], "recommended_next_test": "Patch pipe"}'
+            fault_claim = (
+                '{"hypotheses": ["Pipe integrity is compromised at 24 cm by a confirmed crack."], '
+                '"next_test": "repeat_scan"}'
             )
-            rep_leak = run_multimodal_diagnostics(
+            fault_report = run_multimodal_diagnostics(
                 packet=packet, image_paths=[img], opt_in_external_upload=True,
-                provider_caller=lambda _p, _imgs: leak_claim,
+                provider_caller=lambda _p, _imgs: fault_claim,
             )
-            self.assertEqual(rep_leak.source, "offline_deterministic_fallback")
-            self.assertIn("leak", (rep_leak.api_error or "").lower())
+            self.assertEqual(fault_report.source, "offline_deterministic_fallback")
+            self.assertIn("Unknown model hypothesis code", fault_report.api_error or "")
+            self.assertNotIn("confirmed crack", fault_report.summary)
 
     def test_play_and_record_timeout_stops_stalled_driver(self) -> None:
         class StalledSD:
@@ -328,6 +344,42 @@ class ReviewGuardTests(unittest.TestCase):
         self.assertTrue(cap_data.cap_valid)
         expected_t_cap = 2.0 * geom.length_m / geom.sound_speed_m_s
         self.assertAlmostEqual(cap_data.t_cap_s, expected_t_cap, delta=0.0006)
+
+    def test_interior_echo_does_not_become_cap_anchor(self) -> None:
+        geometry = PipeGeometry(50.0, 25.0, temperature_c=25.0)
+        exc = ExcitationConfig.for_geometry(geometry, f_end_hz=4800.0)
+        det = DetectionConfig.for_geometry(geometry)
+        sweep = generate_excitation(exc)
+        schedule = build_playback_schedule(sweep)
+        audio = make_synthetic_audio_config()
+
+        def capture(seed: int, far_end_amplitude: float, obstructions: list[SyntheticEcho]) -> np.ndarray:
+            return synthesize_continuous_recording(
+                sweep, schedule, SyntheticPipeScenario(
+                    geometry, obstructions=obstructions, far_end_amplitude=far_end_amplitude,
+                    noise_std=0.0004, seed=seed,
+                ),
+            )
+
+        baseline = capture(61, -0.12, [])
+        with TemporaryDirectory() as directory:
+            runs = Path(directory)
+            session, _ = build_open_calibration(
+                baseline, baseline, schedule, sweep, audio, geometry, det, runs, mode="synthetic",
+            )
+            for echo_amplitude, reflections, expected in (
+                (-0.12, [SyntheticEcho(34.0, 0.20)], False),
+                (0.22, [], True),
+                (0.22, [SyntheticEcho(34.0, 0.20)], True),
+            ):
+                recording = capture(62, echo_amplitude, reflections)
+                _, cap = attach_cap_calibration(
+                    session, recording, recording, schedule, sweep, audio, det, runs, activate=False,
+                )
+                self.assertEqual(cap.cap_valid, expected)
+                if expected:
+                    arrival_cm = 50.0 * geometry.sound_speed_m_s * cap.t_cap_s
+                    self.assertAlmostEqual(arrival_cm, 50.0, delta=1.5)
 
     def test_replay_prefix_deduplication_latest_guard_and_prompt_refresh(self) -> None:
         geom = PipeGeometry(length_cm=50.0, inner_diameter_mm=25.0, temperature_c=25.0)
@@ -609,6 +661,7 @@ class ReviewGuardTests(unittest.TestCase):
             def fake_cal_play_and_record(_playback_2d, _acfg):
                 return SimpleNamespace(
                     raw_audio=cal_mono[:, None].astype(np.float32),
+                    audio_config=audio_cfg,
                     selected_mono=cal_mono,
                     sample_rate_hz=48000,
                     peak_abs=float(np.max(np.abs(cal_mono))),
@@ -707,7 +760,7 @@ class ReviewGuardTests(unittest.TestCase):
         )
         scan_rec = synthesize_continuous_recording(
             sweep=sweep,
-            schedule=sched,
+            schedule=build_playback_schedule(sweep, repetitions=3, output_channels=1),
             scenario=SyntheticPipeScenario(
                 geometry=geom_scan,
                 obstructions=[SyntheticEcho(distance_cm=25.0, amplitude=0.25)],
@@ -742,7 +795,8 @@ class ReviewGuardTests(unittest.TestCase):
             try:
                 qs = (
                     f"fs=48000&length_cm=50&diameter_mm=25&standoff_cm=0&temp_c=26.0"
-                    f"&f_start={exc.f_start_hz}&f_end={exc.f_end_hz}&repetitions=5&amp_dbfs={exc.amplitude_dbfs}"
+                    f"&f_start={exc.f_start_hz}&f_end={exc.f_end_hz}&repetitions=3&amp_dbfs={exc.amplitude_dbfs}"
+                    "&inspection_id=pipe-1&pipe_end=A"
                 )
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/scan?{qs}",
@@ -764,6 +818,21 @@ class ReviewGuardTests(unittest.TestCase):
             saved_meta = json.loads((runs_dir / "scans" / scan_id / "scan_metadata.json").read_text(encoding="utf-8"))
             self.assertEqual(saved_meta["calibration_manifest"]["geometry"]["temperature_c"], 26.0)
             self.assertEqual(saved_meta["baseline_temperature_c"], 25.0)
+            self.assertEqual(saved_meta["calibration_manifest"]["excitation"]["repetitions"], 5)
+            self.assertEqual(saved_meta["capture"]["excitation"]["repetitions"], 3)
+            self.assertEqual(payload["measurement"]["inspection_id"], "pipe-1")
+            self.assertEqual(payload["measurement"]["pipe_end"], "A")
+            scan_dir = runs_dir / "scans" / scan_id
+            with TemporaryDirectory() as portable_dir:
+                isolated = Path(portable_dir)
+                with zipfile.ZipFile(export_scan_bundle_zip(scan_dir)) as bundle:
+                    bundle.extractall(isolated)
+                replayed, _, _ = replay_saved_scan(isolated, isolated)
+            measurement = payload["measurement"]
+            self.assertEqual(replayed.quality_metrics["total_sweeps"], 3)
+            self.assertEqual(replayed.dsp_status, "anomaly_detected")
+            self.assertEqual(round(replayed.estimated_location_cm, 2), measurement["estimated_location_cm"])
+            self.assertEqual(replayed.capture.capture_id, scan_id)
 
     def test_wide_pipe_remains_compatible_under_one_degree_cooling(self) -> None:
         g_cal = PipeGeometry(200.0, 110.0, 0.0, 25.0, temperature_assumed=False)
@@ -872,7 +941,17 @@ class ReviewGuardTests(unittest.TestCase):
                 sim_warm[:, None].astype(np.float32),
                 baseline_temperature_c=geom_base.temperature_c,
             )
-            replayed, _, _ = replay_saved_scan(scan_dir, runs_dir=runs_dir)
+            replayed, replay_session, replay_raw = replay_saved_scan(scan_dir, runs_dir=runs_dir)
+            replay_dir = save_scan_artifacts(
+                runs_dir, replayed, replay_session, replay_raw, update_latest=False,
+            )
+            second, _, _ = replay_saved_scan(replay_dir, runs_dir=runs_dir)
+            self.assertEqual(second.dsp_status, replayed.dsp_status)
+            self.assertEqual(second.capture.baseline_temperature_c, 20.0)
+            self.assertEqual(second.capture.source_mode, "synthetic")
+            self.assertEqual(second.capture.capture_id, res.scan_id)
+            with self.assertRaisesRegex(ValueError, "physical capture"):
+                append_verification_trial(runs_dir, second.scan_id, second.dsp_status, None, None, capture=second.capture)
         self.assertEqual(replayed.dsp_status, "no_detectable_anomaly")
 
     def test_plots_audio_uint8_and_fusion_defensive_edge_cases(self) -> None:
@@ -927,7 +1006,14 @@ class ReviewGuardTests(unittest.TestCase):
             "estimated_location_cm": 22.0,
             "far_end_shadowing_ratio": 0.0,
         }
-        inc_scan = {**det_scan, "dsp_status": "inconclusive", "estimated_location_cm": None}
+        det_scan.update(
+            inspection_id="bench", source_mode="synthetic", inner_diameter_mm=25.0,
+            capture_id="sim_a", pipe_end="A",
+        )
+        inc_scan = {
+            **det_scan, "dsp_status": "inconclusive", "estimated_location_cm": None,
+            "capture_id": "sim_b", "pipe_end": "B",
+        }
         fused = fuse_bidirectional_scans(det_scan, inc_scan)
         self.assertEqual(fused.fusion_verdict, "single_end_confirmed")
         self.assertIn("End B was inconclusive", fused.summary)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import platform
 import threading
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -332,12 +332,13 @@ def select_stable_input_channel(raw_audio_2d: np.ndarray) -> int:
     if arr.size == 0 or arr.shape[0] == 0 or arr.ndim == 1 or arr.shape[1] == 1:
         return 0
     best_ch = 0
-    best_score = -1.0
+    best_score = (False, -1.0, -1.0)
     for ch in range(arr.shape[1]):
         col = arr[:, ch]
         clip_frac = float(np.mean(np.abs(col) >= 0.99))
         rms = float(np.sqrt(np.mean(col**2)))
-        score = rms * (0.1 if clip_frac > 0.001 else 1.0)
+        clipped = clip_frac > 0.001
+        score = (not clipped, -clip_frac if clipped else 0.0, rms)
         if score > best_score:
             best_score = score
             best_ch = ch
@@ -372,6 +373,15 @@ def _compute_capture_stats(
         is_silent=is_silent,
         is_clipped=is_clipped,
     )
+
+
+def select_calibration_channel(capture: CaptureResult) -> CaptureResult:
+    """Lock the reference channel and recompute quality metrics on that channel."""
+    audio_cfg = replace(
+        capture.audio_config,
+        selected_input_channel=select_stable_input_channel(capture.raw_audio),
+    )
+    return _compute_capture_stats(capture.raw_audio, audio_cfg, capture.status_flags)
 
 
 def play_and_record(
